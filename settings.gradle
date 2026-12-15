@@ -1,0 +1,18 @@
+pluginManagement {
+    repositories {
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+rootProject.name = 'multiplayer-map'
+
+include 'common', 'server'
+// The Docker build excludes mod/ to avoid downloading Minecraft/Loom for a server-only image.
+if (file('mod').isDirectory()) {
+    include 'mod'
+}
