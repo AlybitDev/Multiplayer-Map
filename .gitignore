@@ -1,0 +1,36 @@
+# Build outputs
+.gradle/
+**/build/
+out/
+*.class
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Minecraft / Fabric development runs (may contain local configs with passwords)
+run/
+mod/run/
+logs/
+crash-reports/
+
+# Local server data and secrets
+/data/
+/server/data/
+/config.json
+/server/config.json
+.env
+.env.*
+!.env.example
+
+# Logs and native crash files
+*.log
+hs_err_pid*
+
+# OS files
+.DS_Store
+Thumbs.db

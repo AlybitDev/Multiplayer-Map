@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit configuration for Multiplayer Map.
+# Pull requests are reviewed automatically against main. Keep this file in sync with
+# CONTRIBUTING.md and docs/http-api.md whenever the protocol or threat model changes.
+language: "en-US"
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: false
+  sequence_diagrams: true
+  estimate_code_review_effort: true
+  poem: false
+  in_progress_fortune: false
+  enable_prompt_for_ai_agents: true
+
+  path_filters:
+    - "!**/build/**"
+    - "!.gradle/**"
+    - "!gradle/wrapper/gradle-wrapper.jar"
+    - "!**/*.png"
+    - "!**/*.jpg"
+    - "!docs/screenshots/**"
+    - "!**/run/**"
+    - "!**/data/**"
+
+  path_instructions:
+    - path: "server/src/main/java/**"
+      instructions: |
+        Security and reliability are the priority for the map server.
+        - Every /api/v1 route must go through rate limiting, the correct HTTP method check, and constant-time bearer authentication before reading a request body. /healthz is the only unauthenticated API.
+        - Validate all client-controlled values: protocol version, world ID, dimension ID, chunk/region bounds, Base64 decoding and exact 1024-byte pixel payloads. Reject an entire batch on any invalid chunk so partial writes cannot happen.
+        - Bodies must be bounded both before and after gzip decompression (decompression bombs). Do not trust Content-Length or X-Forwarded-For unless trustProxy is explicitly enabled.
+        - Never log passwords, bearer tokens or Authorization headers. Never place raw world/dimension strings into filesystem paths; keep the Base64URL directory encoding and validation.
+        - Check lock ordering, per-region/per-dimension synchronization, cache invalidation, atomic file replacement, and style-consistent error handling. Timestamps must come from the server clock, not clients.
+        - Flag any change that weakens authentication, rate limiting, bounds checks, or silently leaks internal exception details in HTTP responses.
+    - path: "common/src/main/java/**"
+      instructions: |
+        This module is the wire format shared by the server, the Fabric mod and (indirectly) tests.
+        - Coordinate math must use floorDiv/floorMod so negative chunk, region and block coordinates stay correct. Region = 16x16 chunks; tile = 256x256 pixels at 1 px/block.
+        - Wire changes require a protocol version bump and matching updates in server, mod, web viewer, docs/http-api.md and tests.
+        - Keep this module free of Minecraft, Fabric, Jackson and other runtime dependencies.
+    - path: "mod/src/main/java/**"
+      instructions: |
+        This is a client-only Fabric mod. Minecraft APIs and GPU texture registration must only be touched on the client thread.
+        - Network I/O belongs on the shared executor; results post back via Minecraft.execute and must check the generation/session guard so stale responses from an old world or config never mutate state.
+        - Check for texture and bitmap leaks on refresh, eviction, world change, config change and screen close. Released texture identifiers must never be rendered.
+        - Never log, put in a URL, or display the map password. Validate server URLs, forbid redirects, bound response sizes and validate PNG headers before uploading textures.
+        - Review sync correctness: hash comparison, stale refresh scheduling, backoff, rate limiting, clock offset handling, upload batch size, and avoiding upload loops between clients.
+        - Key mappings must stay rebindable via vanilla Controls and use lang entries. Screens must use the 26.4 extraction APIs correctly and keep mutation limited to the client thread.
+    - path: "server/src/main/resources/web/**"
+      instructions: |
+        The web viewer is a single-page canvas map served by the map server.
+        - Never insert untrusted data with innerHTML/insertAdjacentHTML; use textContent, Option, value and DOM APIs. Keep the existing CSP working (no external scripts/styles/images).
+        - The bearer token must only be sent as an Authorization header to same-origin API URLs, never placed in URLs, logs or the DOM. Signing out must clear sessionStorage and tile bitmaps.
+        - Check fetch/session-epoch handling, 401/304/error paths, canvas DPR math, tile cache eviction and ImageBitmap.close() leaks, wheel/pointer/keyboard bounds, and accessibility labels.
+    - path: "**/src/test/**"
+      instructions: |
+        Tests should protect behavior and security boundaries, not just happy paths.
+        - Verify status codes and error cases (401, 400, 404, 405, 413, 415, 429, 304, corrupted files, invalid input), not only that a request returns 200.
+        - Use deterministic clocks, temporary directories and ephemeral ports; avoid flakiness, sleeps and external network calls.
+        - New features or bug fixes need a regression test. Flag missing assertions on numeric bounds, concurrency or refresh scheduling logic.
+    - path: ".github/**"
+      instructions: |
+        Keep CI reproducible and safe: least-privilege permissions, pinned action major versions, no secrets in pull_request workflows, artifacts built from the same commit. Required status check context must remain `build`.
+    - path: "**/*.gradle"
+      instructions: |
+        Keep Gradle configuration cache compatible (no Project references inside execution-time closures). Do not remove Java 25 release targets, tests, fatJar packaging or the bundled common classes in the mod jar. Flag accidental dependency or protocol drift.
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+      - "[skip review]"
+    labels:
+      - "!do-not-review"
+
+chat:
+  auto_reply: true
