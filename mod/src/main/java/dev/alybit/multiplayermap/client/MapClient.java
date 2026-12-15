@@ -1,0 +1,341 @@
+package dev.alybit.multiplayermap.client;
+
+import dev.alybit.multiplayermap.common.Protocol;
+import dev.alybit.multiplayermap.common.Validation;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.server.IntegratedServer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+
+/**
+ * Client-side coordinator: owns configuration, networking, tile textures and chunk sync.
+ * Lifecycle methods ({@link #tick}, {@link #updateConfig}) run on the client thread.
+ */
+public final class MapClient {
+    private static final Logger LOGGER = LoggerFactory.getLogger("multiplayermap");
+    private static final AtomicInteger THREAD_COUNTER = new AtomicInteger();
+
+    private final Path configPath;
+    private final ExecutorService executor;
+    private final TileTextureManager tiles;
+    private final ChunkSyncManager sync;
+    private final AtomicLong generation = new AtomicLong();
+
+    private volatile MapConfig config;
+    private volatile MapApiClient api;
+    private volatile String configError = "";
+    private volatile String lastError = "";
+    private volatile long lastErrorAt;
+    private volatile ServerInfoHolder serverInfo;
+    private volatile long serverStaleAfterSeconds;
+    private volatile long serverClockOffsetMs;
+
+    private ClientLevel lastLevel;
+    private String currentWorldKey = "";
+    private String currentDimensionKey = "";
+
+    private record ServerInfoHolder(MapApiClient.ServerInfo info, long fetchedAtMillis) {
+    }
+
+    public MapClient(MapConfig initialConfig, Path configPath) {
+        this.configPath = configPath;
+        MapConfig sanitized = initialConfig.copy();
+        sanitized.sanitize();
+        this.config = sanitized;
+        this.executor = Executors.newFixedThreadPool(4, runnable -> {
+            Thread thread = new Thread(runnable, "multiplayermap-net-" + THREAD_COUNTER.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.tiles = new TileTextureManager(this);
+        this.sync = new ChunkSyncManager(this);
+        rebuildApi();
+    }
+
+    // ------------------------------------------------------------------ accessors
+
+    public MapConfig config() {
+        return config;
+    }
+
+    public MapApiClient api() {
+        return api;
+    }
+
+    public ExecutorService executor() {
+        return executor;
+    }
+
+    public long generation() {
+        return generation.get();
+    }
+
+    public TileTextureManager tiles() {
+        return tiles;
+    }
+
+    public ChunkSyncManager sync() {
+        return sync;
+    }
+
+    public String currentWorldKey() {
+        return currentWorldKey;
+    }
+
+    public String currentDimensionKey() {
+        return currentDimensionKey;
+    }
+
+    public long serverStaleAfterSeconds() {
+        return serverStaleAfterSeconds;
+    }
+
+    public long serverClockOffsetMs() {
+        return serverClockOffsetMs;
+    }
+
+    public MapApiClient.ServerInfo serverInfo() {
+        ServerInfoHolder holder = serverInfo;
+        return holder == null ? null : holder.info();
+    }
+
+    public long serverInfoAgeMillis(long nowMillis) {
+        ServerInfoHolder holder = serverInfo;
+        return holder == null ? Long.MAX_VALUE : nowMillis - holder.fetchedAtMillis();
+    }
+
+    public boolean isConfigured() {
+        return api != null;
+    }
+
+    public boolean isUploadEnabled() {
+        return api != null && config.uploadEnabled;
+    }
+
+    public String configError() {
+        return configError;
+    }
+
+    public String lastError() {
+        if (api == null) {
+            return configError;
+        }
+        return lastError;
+    }
+
+    public long lastErrorAt() {
+        return lastErrorAt;
+    }
+
+    public void reportError(String message) {
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        lastError = message;
+        lastErrorAt = System.currentTimeMillis();
+    }
+
+    public void clearError() {
+        lastError = "";
+        lastErrorAt = 0L;
+    }
+
+    public void setServerStaleAfterSeconds(long seconds) {
+        if (seconds > 0) {
+            serverStaleAfterSeconds = seconds;
+            ServerInfoHolder holder = serverInfo;
+            if (holder != null && holder.info().staleAfterSeconds() != seconds) {
+                MapApiClient.ServerInfo old = holder.info();
+                serverInfo = new ServerInfoHolder(new MapApiClient.ServerInfo(
+                        old.protocol(), seconds, old.tileSize(), old.chunkPixelsPerSide(),
+                        old.maxChunksPerUpload(), old.version(), old.serverTime()), holder.fetchedAtMillis());
+            }
+        }
+    }
+
+    public void setServerClockOffset(long offsetMillis) {
+        serverClockOffsetMs = offsetMillis;
+    }
+
+    public void setServerInfo(MapApiClient.ServerInfo info, long nowMillis) {
+        serverInfo = new ServerInfoHolder(info, nowMillis);
+        serverStaleAfterSeconds = info.staleAfterSeconds();
+    }
+
+    public long effectiveRefreshMillis() {
+        long configured = Math.max(1, config.refreshIntervalMinutes) * 60_000L;
+        long staleAfter = serverStaleAfterSeconds;
+        if (staleAfter > 0) {
+            configured = Math.min(configured, staleAfter * 1000L);
+        }
+        return Math.max(1_000L, configured);
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    /** Called from the end-of-client-tick event (client thread). */
+    public void tick(Minecraft minecraft) {
+        ClientLevel level = minecraft.level;
+        if (level == null) {
+            if (lastLevel != null || !currentWorldKey.isEmpty()) {
+                lastLevel = null;
+                currentWorldKey = "";
+                currentDimensionKey = "";
+                sync.onWorldChanged("", "");
+            }
+            return;
+        }
+        String world = resolveWorldKey(minecraft);
+        String dimension = level.dimension().identifier().toString();
+        if (level != lastLevel || !world.equals(currentWorldKey) || !dimension.equals(currentDimensionKey)) {
+            lastLevel = level;
+            currentWorldKey = world;
+            currentDimensionKey = dimension;
+            sync.onWorldChanged(world, dimension);
+        }
+        sync.tick(minecraft);
+    }
+
+    /** Applies, persists and activates a new configuration (client thread). */
+    public void updateConfig(MapConfig newConfig) {
+        MapConfig sanitized = newConfig.copy();
+        sanitized.sanitize();
+        sanitized.save(configPath);
+        config = sanitized;
+        generation.incrementAndGet();
+        serverInfo = null;
+        serverStaleAfterSeconds = 0L;
+        serverClockOffsetMs = 0L;
+        clearError();
+        rebuildApi();
+        tiles.clear();
+        sync.onWorldChanged(currentWorldKey, currentDimensionKey);
+    }
+
+    /** Moves the minimap without tearing down connections or cached map tiles. */
+    public void updateMinimapLayout(double anchorX, double anchorY) {
+        MapConfig updated = config.copy();
+        updated.minimapAnchorX = anchorX;
+        updated.minimapAnchorY = anchorY;
+        updated.sanitize();
+        updated.save(configPath);
+        config = updated;
+    }
+
+    private void rebuildApi() {
+        MapConfig cfg = config;
+        if (!cfg.hasCredentials()) {
+            api = null;
+            configError = "Map server is not configured. Open Settings to enter the URL and password.";
+            return;
+        }
+        try {
+            api = new MapApiClient(cfg);
+            configError = "";
+        } catch (IllegalArgumentException e) {
+            api = null;
+            configError = e.getMessage();
+        }
+    }
+
+    /** Derives the map world ID from the connected Minecraft server or singleplayer world. */
+    public String resolveWorldKey(Minecraft minecraft) {
+        String override = config.worldIdOverride;
+        if (override != null && !override.isEmpty() && Validation.isValidWorldId(override)) {
+            return override;
+        }
+        ServerData server = minecraft.getCurrentServer();
+        if (server != null && server.ip != null && !server.ip.isBlank()) {
+            return MapConfig.sanitizeWorldId(server.ip, "minecraft-server");
+        }
+        IntegratedServer singleplayer = minecraft.getSingleplayerServer();
+        if (singleplayer != null) {
+            String name = singleplayer.getWorldData().getLevelName();
+            return MapConfig.sanitizeWorldId("singleplayer-" + name, "singleplayer-world");
+        }
+        return currentWorldKey.isEmpty() ? "minecraft-server" : currentWorldKey;
+    }
+
+    /** Asynchronously loads dimensions known to the map server for the current world. */
+    public void requestDimensions(Consumer<List<MapApiClient.MetaDimension>> callback) {
+        MapApiClient client = api;
+        String world = currentWorldKey;
+        long gen = generation.get();
+        if (client == null || world.isEmpty()) {
+            callback.accept(List.of());
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        executor.execute(() -> {
+            List<MapApiClient.MetaDimension> dimensions;
+            try {
+                dimensions = client.meta(world).dimensions();
+            } catch (RuntimeException e) {
+                dimensions = List.of();
+                minecraft.execute(() -> {
+                    if (generation.get() == gen) {
+                        reportError(e.getMessage() == null ? "Could not load map dimensions." : e.getMessage());
+                    }
+                });
+                return;
+            }
+            List<MapApiClient.MetaDimension> result = dimensions;
+            minecraft.execute(() -> {
+                if (generation.get() == gen) {
+                    callback.accept(result);
+                }
+            });
+        });
+    }
+
+    /** Tests a candidate configuration without saving it. Callback runs on the client thread. */
+    public void testConnection(MapConfig candidate, BiConsumer<Boolean, String> callback) {
+        MapConfig copy = candidate.copy();
+        copy.sanitize();
+        Minecraft minecraft = Minecraft.getInstance();
+        executor.execute(() -> {
+            try {
+                MapApiClient client = new MapApiClient(copy);
+                MapApiClient.ServerInfo info = client.info();
+                if (info.protocol() != Protocol.VERSION) {
+                    throw new MapApiClient.ApiException("Map server uses protocol " + info.protocol()
+                            + " but this mod needs protocol " + Protocol.VERSION + ".", 0);
+                }
+                String message = "Connected to map server v" + info.version()
+                        + " · stale after " + humanDuration(info.staleAfterSeconds());
+                minecraft.execute(() -> callback.accept(true, message));
+            } catch (RuntimeException e) {
+                String message = e.getMessage() == null ? "Connection failed." : e.getMessage();
+                if (!(e instanceof MapApiClient.ApiException) && !(e instanceof IllegalArgumentException)) {
+                    LOGGER.debug("Connection test failed", e);
+                }
+                minecraft.execute(() -> callback.accept(false, message));
+            }
+        });
+    }
+
+    public static String humanDuration(long seconds) {
+        if (seconds <= 0) {
+            return "0 min";
+        }
+        if (seconds % 3600 == 0) {
+            long hours = seconds / 3600;
+            return hours + (hours == 1 ? " hour" : " hours");
+        }
+        if (seconds % 60 == 0) {
+            return (seconds / 60) + " min";
+        }
+        return seconds + " s";
+    }
+}

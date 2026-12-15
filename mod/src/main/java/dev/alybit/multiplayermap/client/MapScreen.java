@@ -1,0 +1,454 @@
+package dev.alybit.multiplayermap.client;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import dev.alybit.multiplayermap.common.MapMath;
+import dev.alybit.multiplayermap.common.Protocol;
+import dev.alybit.multiplayermap.common.ViewportMath;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.renderer.texture.TextureHandle;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.FormattedCharSequence;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Full-screen shared world map. Pan by dragging or with WASD/arrow keys, zoom with the
+ * mouse wheel, and switch dimensions with the dimension button.
+ */
+public final class MapScreen extends Screen {
+    private static final double WORLD_LIMIT = 30_000_000.0;
+    private static final double PAN_STEP_PIXELS = 72.0;
+
+    private final MapClient mapClient;
+
+    private double centerX;
+    private double centerZ;
+    private double pixelsPerBlock = 1.0;
+    private String selectedWorld = "";
+    private String selectedDimension = "";
+    private boolean centeredOnPlayer;
+
+    private boolean draggingMap;
+    private double dragLastX;
+    private double dragLastY;
+
+    private final List<MapApiClient.MetaDimension> serverDimensions = new ArrayList<>();
+    private final List<String> dimensionChoices = new ArrayList<>();
+    private Button dimensionButton;
+    private int metaTicks;
+
+    public MapScreen(MapClient mapClient) {
+        super(Component.literal("Multiplayer Map"));
+        this.mapClient = mapClient;
+    }
+
+    @Override
+    protected void init() {
+        if (selectedWorld.isEmpty()) {
+            selectedWorld = mapClient.currentWorldKey();
+        }
+        if (selectedDimension.isEmpty()) {
+            String current = mapClient.currentDimensionKey();
+            selectedDimension = current.isEmpty() ? "minecraft:overworld" : current;
+        }
+        if (!centeredOnPlayer && minecraft.player != null) {
+            centerX = minecraft.player.getX();
+            centerZ = minecraft.player.getZ();
+            centeredOnPlayer = true;
+        }
+
+        rebuildDimensionChoices();
+
+        int gap = 4;
+        int count = 5;
+        int available = Math.max(count * 44, this.width - 16);
+        int buttonWidth = Math.min(112, (available - gap * (count - 1)) / count);
+        int totalWidth = buttonWidth * count + gap * (count - 1);
+        int startX = Math.max(4, (this.width - totalWidth) / 2);
+        int y = 7;
+        int x = startX;
+
+        addRenderableWidget(Button.builder(Component.literal("Settings"), button -> minecraft.gui.setScreen(new MapConfigScreen(this, mapClient)))
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Map server URL, password and display options"))
+                .build());
+        x += buttonWidth + gap;
+
+        addRenderableWidget(Button.builder(Component.literal("Minimap"), button -> minecraft.gui.setScreen(new MinimapLayoutScreen(mapClient, this)))
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Drag the minimap to a new position on the HUD"))
+                .build());
+        x += buttonWidth + gap;
+
+        addRenderableWidget(Button.builder(Component.literal("Center"), button -> centerOnPlayer())
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Jump to your player (and current dimension)"))
+                .build());
+        x += buttonWidth + gap;
+
+        dimensionButton = Button.builder(Component.literal(buttonDimensionLabel()), button -> cycleDimension())
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Click to cycle through dimensions known on the map server"))
+                .build();
+        addRenderableWidget(dimensionButton);
+        x += buttonWidth + gap;
+
+        addRenderableWidget(Button.builder(Component.literal("Refresh"), button -> {
+                    mapClient.tiles().markAllForRefresh();
+                    requestDimensions();
+                })
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Re-check visible map tiles and dimensions on the server"))
+                .build());
+
+        // Returning from a child screen must not leave a button focused (and its tooltip
+        // floating over the map).
+        clearFocus();
+        requestDimensions();
+    }
+
+    private void requestDimensions() {
+        if (!mapClient.isConfigured() || selectedWorld.isEmpty()) {
+            return;
+        }
+        mapClient.requestDimensions(dimensions -> {
+            if (minecraft.gui.screen() != this) {
+                return;
+            }
+            serverDimensions.clear();
+            serverDimensions.addAll(dimensions);
+            rebuildDimensionChoices();
+            if (dimensionButton != null) {
+                dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
+            }
+        });
+    }
+
+    private void rebuildDimensionChoices() {
+        LinkedHashSet<String> choices = new LinkedHashSet<>();
+        String current = mapClient.currentDimensionKey();
+        if (!current.isEmpty()) {
+            choices.add(current);
+        }
+        if (!selectedDimension.isEmpty()) {
+            choices.add(selectedDimension);
+        }
+        for (MapApiClient.MetaDimension dimension : serverDimensions) {
+            choices.add(dimension.dimension());
+        }
+        dimensionChoices.clear();
+        dimensionChoices.addAll(choices);
+    }
+
+    private String buttonDimensionLabel() {
+        return MapRenderUtil.dimensionShortName(selectedDimension);
+    }
+
+    private void cycleDimension() {
+        if (dimensionChoices.isEmpty()) {
+            rebuildDimensionChoices();
+        }
+        if (dimensionChoices.isEmpty()) {
+            return;
+        }
+        int index = dimensionChoices.indexOf(selectedDimension);
+        int next = (index + 1) % dimensionChoices.size();
+        selectedDimension = dimensionChoices.get(next);
+        if (dimensionButton != null) {
+            dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
+        }
+    }
+
+    private void centerOnPlayer() {
+        if (minecraft.player == null) {
+            centerX = 0.0;
+            centerZ = 0.0;
+            return;
+        }
+        centerX = minecraft.player.getX();
+        centerZ = minecraft.player.getZ();
+        String current = mapClient.currentDimensionKey();
+        if (!current.isEmpty() && dimensionChoices.contains(current)) {
+            selectedDimension = current;
+            if (dimensionButton != null) {
+                dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
+            }
+        }
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        metaTicks++;
+        if (metaTicks >= 200) {
+            metaTicks = 0;
+            requestDimensions();
+        }
+    }
+
+    @Override
+    public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
+        if (super.mouseClicked(event, doubleClick)) {
+            return true;
+        }
+        if (event.isLeftMouse()) {
+            draggingMap = true;
+            dragLastX = event.x();
+            dragLastY = event.y();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent event, double dragX, double dragY) {
+        if (draggingMap && event.isLeftMouse()) {
+            double dx = event.x() - dragLastX;
+            double dy = event.y() - dragLastY;
+            dragLastX = event.x();
+            dragLastY = event.y();
+            centerX -= dx / pixelsPerBlock;
+            centerZ -= dy / pixelsPerBlock;
+            clampCenter();
+            return true;
+        }
+        return super.mouseDragged(event, dragX, dragY);
+    }
+
+    @Override
+    public boolean mouseReleased(net.minecraft.client.input.MouseButtonEvent event) {
+        if (draggingMap) {
+            draggingMap = false;
+            return true;
+        }
+        return super.mouseReleased(event);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        if (super.mouseScrolled(mouseX, mouseY, scrollX, scrollY)) {
+            return true;
+        }
+        if (scrollY != 0.0) {
+            zoomAt(mouseX, mouseY, scrollY > 0.0 ? 1.25 : 1.0 / 1.25);
+            return true;
+        }
+        return false;
+    }
+
+    private void zoomAt(double mouseX, double mouseY, double factor) {
+        double blockX = ViewportMath.screenToBlockX(mouseX, width / 2.0, centerX, pixelsPerBlock);
+        double blockZ = ViewportMath.screenToBlockZ(mouseY, height / 2.0, centerZ, pixelsPerBlock);
+        double newZoom = ViewportMath.clampZoom(pixelsPerBlock * factor);
+        if (newZoom == pixelsPerBlock) {
+            return;
+        }
+        pixelsPerBlock = newZoom;
+        centerX = blockX - (mouseX - width / 2.0) / pixelsPerBlock;
+        centerZ = blockZ - (mouseY - height / 2.0) / pixelsPerBlock;
+        clampCenter();
+    }
+
+    private void clampCenter() {
+        centerX = Math.max(-WORLD_LIMIT, Math.min(WORLD_LIMIT, centerX));
+        centerZ = Math.max(-WORLD_LIMIT, Math.min(WORLD_LIMIT, centerZ));
+    }
+
+    @Override
+    public boolean keyPressed(net.minecraft.client.input.KeyEvent event) {
+        if (super.keyPressed(event)) {
+            return true;
+        }
+        double dx = 0.0;
+        double dz = 0.0;
+        switch (event.key()) {
+            case InputConstants.KEY_W, InputConstants.KEY_UP -> dz = -1.0;
+            case InputConstants.KEY_S, InputConstants.KEY_DOWN -> dz = 1.0;
+            case InputConstants.KEY_A, InputConstants.KEY_LEFT -> dx = -1.0;
+            case InputConstants.KEY_D, InputConstants.KEY_RIGHT -> dx = 1.0;
+            case InputConstants.KEY_EQUALS, InputConstants.KEY_ADD -> {
+                zoomAt(width / 2.0, height / 2.0, 1.25);
+                return true;
+            }
+            case InputConstants.KEY_MINUS -> {
+                zoomAt(width / 2.0, height / 2.0, 1.0 / 1.25);
+                return true;
+            }
+            default -> {
+                return false;
+            }
+        }
+        centerX += dx * PAN_STEP_PIXELS / pixelsPerBlock;
+        centerZ += dz * PAN_STEP_PIXELS / pixelsPerBlock;
+        clampCenter();
+        return true;
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        final int topBarHeight = 34;
+        final int bottomBarHeight = 20;
+        long now = System.currentTimeMillis();
+
+        graphics.fill(0, 0, width, height, 0xFF0B1016);
+        drawTiles(graphics, topBarHeight, bottomBarHeight, now);
+        drawPlayerMarker(graphics, topBarHeight, bottomBarHeight);
+
+        // Translucent chrome bars.
+        graphics.fill(0, 0, width, topBarHeight, 0xE6121820);
+        graphics.fill(0, topBarHeight - 1, width, topBarHeight, 0x33FFFFFF);
+        graphics.fill(0, height - bottomBarHeight, width, height, 0xE6121820);
+        graphics.fill(0, height - bottomBarHeight, width, height - bottomBarHeight + 1, 0x33FFFFFF);
+
+        drawBottomBar(graphics, bottomBarHeight);
+        drawNotices(graphics, topBarHeight, bottomBarHeight);
+
+        super.extractRenderState(graphics);
+    }
+
+    private void drawTiles(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight, long now) {
+        if (!mapClient.isConfigured() || selectedWorld.isEmpty() || selectedDimension.isEmpty()) {
+            return;
+        }
+        double halfWidthBlocks = width / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
+        double halfHeightBlocks = height / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
+        int minRx = ViewportMath.minRegionForBlock(centerX - halfWidthBlocks);
+        int maxRx = ViewportMath.maxRegionForBlock(centerX + halfWidthBlocks);
+        int minRz = ViewportMath.minRegionForBlock(centerZ - halfHeightBlocks);
+        int maxRz = ViewportMath.maxRegionForBlock(centerZ + halfHeightBlocks);
+        double tilePixels = Protocol.TILE_PIXELS * pixelsPerBlock;
+
+        for (int rz = minRz; rz <= maxRz; rz++) {
+            for (int rx = minRx; rx <= maxRx; rx++) {
+                if (!MapMath.isValidRegion(rx, rz)) {
+                    continue;
+                }
+                double x0 = ViewportMath.blockToScreenX(MapMath.regionToBlock(rx), width / 2.0, centerX, pixelsPerBlock);
+                double y0 = ViewportMath.blockToScreenZ(MapMath.regionToBlock(rz), height / 2.0, centerZ, pixelsPerBlock);
+                double x1 = x0 + tilePixels;
+                double y1 = y0 + tilePixels;
+                if (x1 < 0 || y1 < topBarHeight || x0 > width || y0 > height - bottomBarHeight) {
+                    continue;
+                }
+                Identifier texture = mapClient.tiles().textureFor(
+                        new TileTextureManager.TileKey(selectedWorld, selectedDimension, rx, rz), now);
+                if (texture == null) {
+                    continue;
+                }
+                TextureHandle handle = minecraft.getTextureManager().getTexture(texture);
+                graphics.blit(handle.textureView(), handle.sampler(),
+                        (int) Math.round(x0), (int) Math.round(y0),
+                        (int) Math.round(x1), (int) Math.round(y1),
+                        0.0F, 1.0F, 0.0F, 1.0F);
+            }
+        }
+    }
+
+    private void drawPlayerMarker(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {
+        if (minecraft.player == null) {
+            return;
+        }
+        if (!selectedWorld.equals(mapClient.currentWorldKey())
+                || !selectedDimension.equals(mapClient.currentDimensionKey())) {
+            return;
+        }
+        double screenX = ViewportMath.blockToScreenX(minecraft.player.getX(), width / 2.0, centerX, pixelsPerBlock);
+        double screenY = ViewportMath.blockToScreenZ(minecraft.player.getZ(), height / 2.0, centerZ, pixelsPerBlock);
+        boolean clamped = false;
+        float minX = 14.0F;
+        float maxX = width - 14.0F;
+        float minY = topBarHeight + 14.0F;
+        float maxY = height - bottomBarHeight - 14.0F;
+        if (screenX < minX || screenX > maxX || screenY < minY || screenY > maxY) {
+            clamped = true;
+        }
+        float drawX = (float) Math.max(minX, Math.min(maxX, screenX));
+        float drawY = (float) Math.max(minY, Math.min(maxY, screenY));
+        if (clamped) {
+            // A small dark disc-like backdrop makes the clamped arrow easy to spot at the edge.
+            graphics.fill((int) drawX - 9, (int) drawY - 9, (int) drawX + 9, (int) drawY + 9, 0x990B1016);
+            graphics.fill((int) drawX - 8, (int) drawY - 8, (int) drawX + 8, (int) drawY + 8, 0xCC2A3440);
+        }
+        MapRenderUtil.drawPlayerArrow(graphics, drawX, drawY, minecraft.player.getYRot());
+    }
+
+    private void drawBottomBar(GuiGraphicsExtractor graphics, int bottomBarHeight) {
+        Font font = minecraft.font;
+        int textY = height - 13;
+        String left = String.format(Locale.ROOT, "X %.0f  Z %.0f  |  Chunk %d, %d  |  %s  |  Zoom %.2fx",
+                centerX, centerZ,
+                MapMath.blockToChunk((int) Math.floor(centerX)),
+                MapMath.blockToChunk((int) Math.floor(centerZ)),
+                MapRenderUtil.dimensionShortName(selectedDimension), pixelsPerBlock);
+        graphics.text(font, MapRenderUtil.fitText(font, left, width - 16), 8, textY, 0xFFD8E0E8, false);
+
+        String hint = "Drag: pan  |  Scroll: zoom  |  WASD / arrows: move";
+        int leftWidth = font.width(left);
+        int hintWidth = font.width(hint);
+        if (leftWidth + hintWidth + 36 < width) {
+            graphics.text(font, hint, width - hintWidth - 8, textY, 0xFF8D9AA8, false);
+        }
+    }
+
+    private void drawNotices(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {
+        Font font = minecraft.font;
+        if (!mapClient.isConfigured()) {
+            drawSetupPanel(graphics, font);
+            return;
+        }
+
+        String error = mapClient.lastError();
+        if (!error.isEmpty()) {
+            String text = MapRenderUtil.fitText(font, error, width - 36);
+            int boxWidth = font.width(text) + 16;
+            int boxX = (width - boxWidth) / 2;
+            int boxY = topBarHeight + 7;
+            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE63A1D24);
+            graphics.outline(boxX, boxY, boxWidth, 16, 0xFF8A3A45);
+            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFFFC4C4, false);
+        } else if (!mapClient.config().uploadEnabled) {
+            String text = "Uploads paused - showing the shared map read-only";
+            int boxWidth = font.width(text) + 16;
+            int boxX = (width - boxWidth) / 2;
+            int boxY = topBarHeight + 7;
+            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE61C2C40);
+            graphics.outline(boxX, boxY, boxWidth, 16, 0xFF3F5E80);
+            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFCFE2FF, false);
+        }
+        if (draggingMap) {
+            String hint = "Release to drop the map";
+            int hintWidth = font.width(hint);
+            graphics.text(font, hint, (width - hintWidth) / 2, height - bottomBarHeight - 14, 0xFF9AA8B8, false);
+        }
+    }
+
+    private void drawSetupPanel(GuiGraphicsExtractor graphics, Font font) {
+        int boxWidth = Math.min(400, width - 24);
+        List<FormattedCharSequence> lines = font.split(
+                Component.literal(mapClient.lastError()), Math.max(80, boxWidth - 24));
+        int visibleLines = Math.min(3, lines.size());
+        int boxHeight = 48 + visibleLines * (font.lineHeight + 2) + 14;
+        int boxX = (width - boxWidth) / 2;
+        int boxY = (height - boxHeight) / 2;
+        graphics.fill(boxX + 3, boxY + 3, boxX + boxWidth + 3, boxY + boxHeight + 3, 0x66000000);
+        graphics.fill(boxX, boxY, boxX + boxWidth, boxY + boxHeight, 0xF0141B24);
+        graphics.outline(boxX, boxY, boxWidth, boxHeight, 0xFF3A4A5E);
+        graphics.centeredText(font, Component.literal("Shared map not connected"), boxX + boxWidth / 2, boxY + 11, 0xFFFFFFFF);
+        int textY = boxY + 27;
+        for (int i = 0; i < visibleLines; i++) {
+            int lineWidth = font.width(lines.get(i));
+            graphics.text(font, lines.get(i), boxX + (boxWidth - lineWidth) / 2, textY, 0xFFD0D8E0, false);
+            textY += font.lineHeight + 2;
+        }
+        String hint = "Click Settings above to configure the map server.";
+        int hintWidth = font.width(hint);
+        graphics.text(font, hint, boxX + (boxWidth - hintWidth) / 2, boxY + boxHeight - 16, 0xFF8FD1FF, false);
+    }
+}

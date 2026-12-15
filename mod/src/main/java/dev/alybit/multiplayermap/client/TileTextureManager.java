@@ -1,0 +1,281 @@
+package dev.alybit.multiplayermap.client;
+
+import dev.alybit.multiplayermap.common.Protocol;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.Base64TextureProvider2d;
+import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.resources.Identifier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Base64;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Downloads map tiles and turns them into GPU textures. All state is owned by the client
+ * thread; HTTP work runs on the shared background executor and results are posted back.
+ */
+public final class TileTextureManager {
+    private static final Logger LOGGER = LoggerFactory.getLogger("multiplayermap");
+    private static final int MAX_ENTRIES = 160;
+    private static final long REVALIDATE_MILLIS = 15_000L;
+    private static final long ERROR_RETRY_BASE_MILLIS = 3_000L;
+    private static final long ERROR_RETRY_MAX_MILLIS = 60_000L;
+    private static final byte[] PNG_SIGNATURE = {
+            (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+    };
+
+    public record TileKey(String world, String dimension, int rx, int rz) {
+    }
+
+    private enum State {
+        PENDING,
+        LOADED,
+        ERROR
+    }
+
+    private static final class Entry {
+        final TileKey key;
+        State state = State.PENDING;
+        Identifier textureId;
+        String etag;
+        boolean inFlight;
+        long lastUsed;
+        long lastVerified;
+        long nextAttemptAt;
+        int failures;
+
+        Entry(TileKey key) {
+            this.key = key;
+        }
+    }
+
+    private final MapClient client;
+    private final LinkedHashMap<TileKey, Entry> entries = new LinkedHashMap<>();
+    private int textureCounter;
+
+    public TileTextureManager(MapClient client) {
+        this.client = client;
+    }
+
+    /**
+     * Returns the texture for a tile, scheduling a download/revalidation when needed.
+     * Must be called on the client thread.
+     *
+     * @return texture identifier, or {@code null} while the first copy is still loading
+     */
+    public Identifier textureFor(TileKey key, long nowMillis) {
+        Entry entry = entries.get(key);
+        if (entry == null) {
+            entry = new Entry(key);
+            entry.lastUsed = nowMillis;
+            entries.put(key, entry);
+            evictIfNeeded();
+        }
+        entry.lastUsed = nowMillis;
+
+        if (entry.state == State.LOADED) {
+            if (!entry.inFlight && nowMillis >= entry.nextAttemptAt
+                    && nowMillis - entry.lastVerified >= REVALIDATE_MILLIS) {
+                startFetch(entry, entry.etag, nowMillis);
+            }
+            return entry.textureId;
+        }
+
+        if (!entry.inFlight && nowMillis >= entry.nextAttemptAt) {
+            startFetch(entry, null, nowMillis);
+        }
+        return null;
+    }
+
+    /** Forces loaded tiles to be revalidated on their next use (Refresh button). */
+    public void markAllForRefresh() {
+        for (Entry entry : entries.values()) {
+            entry.lastVerified = 0L;
+            entry.nextAttemptAt = 0L;
+        }
+    }
+
+    /** Drops tiles for regions that just received new chunk data. Client thread only. */
+    public void invalidateRegions(String world, String dimension, Collection<int[]> regions) {
+        for (int[] region : regions) {
+            TileKey key = new TileKey(world, dimension, region[0], region[1]);
+            Entry entry = entries.remove(key);
+            if (entry != null) {
+                release(entry);
+            }
+        }
+    }
+
+    /** Releases every texture. Called on the client thread when config or server changes. */
+    public void clear() {
+        for (Entry entry : entries.values()) {
+            release(entry);
+        }
+        entries.clear();
+    }
+
+    private void release(Entry entry) {
+        if (entry.textureId != null) {
+            Minecraft.getInstance().getTextureManager().release(entry.textureId);
+            entry.textureId = null;
+        }
+    }
+
+    private void startFetch(Entry entry, String etag, long nowMillis) {
+        MapApiClient api = client.api();
+        if (api == null) {
+            return;
+        }
+        long generation = client.generation();
+        entry.inFlight = true;
+        TileKey key = entry.key;
+        Minecraft minecraft = Minecraft.getInstance();
+        client.executor().execute(() -> {
+            try {
+                MapApiClient.TileResult result = api.fetchTile(key.world(), key.dimension(), key.rx(), key.rz(), etag);
+                if (result.status() == 200) {
+                    validateTilePng(result.png());
+                }
+                minecraft.execute(() -> applyResult(key, entry, generation, result));
+            } catch (RuntimeException e) {
+                String message = e instanceof MapApiClient.ApiException
+                        ? e.getMessage() : "Map tile download failed.";
+                if (!(e instanceof MapApiClient.ApiException)) {
+                    LOGGER.debug("Tile request failed for {}", key, e);
+                }
+                minecraft.execute(() -> applyFailure(key, entry, generation, message, e));
+            } catch (Throwable t) {
+                LOGGER.error("Unexpected tile download error for {}", key, t);
+                minecraft.execute(() -> applyFailure(key, entry, generation, "Map tile download failed.", t));
+            }
+        });
+    }
+
+    private void applyResult(TileKey key, Entry entry, long generation, MapApiClient.TileResult result) {
+        if (client.generation() != generation || entries.get(key) != entry) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        entry.inFlight = false;
+        if (result.status() == 304) {
+            if (entry.state == State.LOADED) {
+                if (result.etag() != null) {
+                    entry.etag = result.etag();
+                }
+                entry.lastVerified = now;
+                entry.nextAttemptAt = 0L;
+                entry.failures = 0;
+                client.clearError();
+            } else {
+                entry.etag = null;
+                entry.nextAttemptAt = 0L;
+            }
+            return;
+        }
+
+        Minecraft minecraft = Minecraft.getInstance();
+        TextureManager textureManager = minecraft.getTextureManager();
+        Identifier identifier = Identifier.fromNamespaceAndPath(
+                MultiplayerMapClient.MOD_ID, "tile/" + (++textureCounter));
+        try {
+            String base64 = Base64.getEncoder().encodeToString(result.png());
+            textureManager.registerProvider(identifier, new Base64TextureProvider2d(base64));
+            // Force immediate upload on the client thread so bad PNGs fail here, not during rendering.
+            textureManager.getTexture(identifier);
+        } catch (RuntimeException e) {
+            textureManager.release(identifier);
+            LOGGER.warn("Could not create tile texture for {}", key, e);
+            entry.failures++;
+            entry.nextAttemptAt = now + retryDelay(entry.failures);
+            if (entry.state != State.LOADED) {
+                entry.state = State.ERROR;
+            }
+            client.reportError("Could not load map tile image from server.");
+            return;
+        }
+
+        Identifier old = entry.textureId;
+        entry.textureId = identifier;
+        entry.etag = result.etag();
+        entry.state = State.LOADED;
+        entry.lastVerified = now;
+        entry.nextAttemptAt = 0L;
+        entry.failures = 0;
+        if (old != null) {
+            textureManager.release(old);
+        }
+        client.clearError();
+        evictIfNeeded();
+    }
+
+    private void applyFailure(TileKey key, Entry entry, long generation, String message, Throwable cause) {
+        if (client.generation() != generation || entries.get(key) != entry) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        entry.inFlight = false;
+        entry.failures++;
+        int status = cause instanceof MapApiClient.ApiException apiException ? apiException.statusCode() : 0;
+        entry.nextAttemptAt = now + (status == 401 || status == 429
+                ? 15_000L : retryDelay(entry.failures));
+        if (entry.state != State.LOADED) {
+            entry.state = State.ERROR;
+        }
+        client.reportError(message);
+    }
+
+    private static long retryDelay(int failures) {
+        int shift = Math.min(Math.max(failures - 1, 0), 5);
+        return Math.min(ERROR_RETRY_MAX_MILLIS, ERROR_RETRY_BASE_MILLIS << shift);
+    }
+
+    private void evictIfNeeded() {
+        while (entries.size() > MAX_ENTRIES) {
+            Entry victim = null;
+            for (Entry candidate : entries.values()) {
+                if (candidate.inFlight) {
+                    continue;
+                }
+                if (victim == null || candidate.lastUsed < victim.lastUsed) {
+                    victim = candidate;
+                }
+            }
+            if (victim == null) {
+                return;
+            }
+            entries.remove(victim.key);
+            release(victim);
+        }
+    }
+
+    /** Checks the PNG signature and IHDR dimensions before handing bytes to NativeImage. */
+    static void validateTilePng(byte[] png) {
+        if (png == null || png.length < 33) {
+            throw new MapApiClient.ApiException("Map server returned an invalid tile image.", 200);
+        }
+        for (int i = 0; i < PNG_SIGNATURE.length; i++) {
+            if (png[i] != PNG_SIGNATURE[i]) {
+                throw new MapApiClient.ApiException("Map server returned an invalid tile image.", 200);
+            }
+        }
+        if (png[12] != 'I' || png[13] != 'H' || png[14] != 'D' || png[15] != 'R') {
+            throw new MapApiClient.ApiException("Map server returned an invalid tile image.", 200);
+        }
+        int width = readIntBigEndian(png, 16);
+        int height = readIntBigEndian(png, 20);
+        if (width != Protocol.TILE_PIXELS || height != Protocol.TILE_PIXELS) {
+            throw new MapApiClient.ApiException("Map server returned a tile with unexpected dimensions.", 200);
+        }
+    }
+
+    private static int readIntBigEndian(byte[] data, int offset) {
+        return ((data[offset] & 0xff) << 24)
+                | ((data[offset + 1] & 0xff) << 16)
+                | ((data[offset + 2] & 0xff) << 8)
+                | (data[offset + 3] & 0xff);
+    }
+
+}
