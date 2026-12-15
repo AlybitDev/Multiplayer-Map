@@ -1,0 +1,78 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+repositories {
+    mavenCentral()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = 'UTF-8'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+
+base {
+    archivesName = 'multiplayer-map-server'
+}
+
+application {
+    mainClass = 'dev.alybit.multiplayermap.server.MapServerMain'
+    applicationName = 'multiplayer-map-server'
+}
+
+dependencies {
+    implementation project(':common')
+    implementation "com.fasterxml.jackson.core:jackson-databind:${jackson_version}"
+
+    testImplementation platform("org.junit:junit-bom:${junit_version}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+processResources {
+    def projectVersion = project.version
+    inputs.property 'version', projectVersion
+    filesMatching('multiplayer-map-server.properties') {
+        expand 'version': projectVersion
+    }
+}
+
+jar {
+    manifest {
+        attributes 'Main-Class': application.mainClass.get()
+    }
+}
+
+// Self-contained server jar: java -jar multiplayer-map-server-<version>-all.jar
+def runtimeClasspathFiles = configurations.runtimeClasspath
+def mainClassName = application.mainClass.get()
+tasks.register('fatJar', Jar) {
+    group = 'build'
+    description = 'Builds a runnable server jar with all runtime dependencies.'
+    archiveClassifier = 'all'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes 'Main-Class': mainClassName
+    }
+    from sourceSets.main.output
+    dependsOn runtimeClasspathFiles
+    from {
+        runtimeClasspathFiles.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/MANIFEST.MF'
+}
+
+tasks.named('assemble') {
+    dependsOn 'fatJar'
+}

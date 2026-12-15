@@ -1,0 +1,13 @@
+{
+  "host": "0.0.0.0",
+  "port": 8787,
+  "dataDir": "./data",
+  "passwordSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "staleAfterMinutes": 360,
+  "rateLimitPerMinute": 600,
+  "trustProxy": false,
+  "maxBodyBytes": 1048576,
+  "tileCacheSize": 128,
+  "regionCacheSize": 64,
+  "threads": 8
+}

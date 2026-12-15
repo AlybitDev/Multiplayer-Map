@@ -1,0 +1,115 @@
+package dev.alybit.multiplayermap.server;
+
+import dev.alybit.multiplayermap.common.Protocol;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class TileServiceTest {
+    @TempDir
+    Path tempDir;
+
+    private static byte[] solidPixels(int argb) {
+        byte[] pixels = new byte[Protocol.CHUNK_PIXEL_BYTES];
+        for (int i = 0; i < Protocol.PIXELS_PER_CHUNK; i++) {
+            pixels[i * 4] = (byte) (argb >>> 16);
+            pixels[i * 4 + 1] = (byte) (argb >>> 8);
+            pixels[i * 4 + 2] = (byte) argb;
+            pixels[i * 4 + 3] = (byte) (argb >>> 24);
+        }
+        return pixels;
+    }
+
+    @Test
+    void missingRegionProducesTransparentTile() throws Exception {
+        RegionStore store = new RegionStore(tempDir, 8);
+        TileService tiles = new TileService(store, 8);
+        TileService.Tile tile = tiles.getTile("w", "d:dim", 0, 0);
+        assertEquals(0, tile.chunkCount());
+        assertTrue(tile.etag().startsWith("\"") && tile.etag().endsWith("\""));
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(tile.png()));
+        assertEquals(Protocol.TILE_PIXELS, image.getWidth());
+        assertEquals(Protocol.TILE_PIXELS, image.getHeight());
+        assertEquals(0, image.getRGB(0, 0) >>> 24);
+        assertEquals(0, image.getRGB(255, 255) >>> 24);
+    }
+
+    @Test
+    void placesChunksAtCorrectTilePixelsIncludingNegativeRegions() throws Exception {
+        RegionStore store = new RegionStore(tempDir, 8);
+        TileService tiles = new TileService(store, 8);
+        int red = 0xffff0000;
+        int green = 0xff00ff00;
+        store.applyUpdates("w", "d:dim", List.of(
+                new RegionStore.ChunkUpdate(1, 2, solidPixels(red)),
+                new RegionStore.ChunkUpdate(0, 0, solidPixels(green))), 1L);
+
+        BufferedImage positive = ImageIO.read(new ByteArrayInputStream(tiles.getTile("w", "d:dim", 0, 0).png()));
+        // Chunk (1,2) begins at block x=16, z=32.
+        assertEquals(red, positive.getRGB(16, 32));
+        assertEquals(red, positive.getRGB(31, 47));
+        assertEquals(green, positive.getRGB(0, 0));
+        assertEquals(green, positive.getRGB(15, 15));
+        assertEquals(0, positive.getRGB(32, 32) >>> 24);
+
+        // Chunk (-1,-1) is the south-east-most chunk of region (-1,-1).
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(-1, -1, solidPixels(red))), 2L);
+        BufferedImage negative = ImageIO.read(new ByteArrayInputStream(tiles.getTile("w", "d:dim", -1, -1).png()));
+        assertEquals(red, negative.getRGB(255, 255));
+        assertEquals(red, negative.getRGB(240, 240));
+        assertEquals(0, negative.getRGB(239, 239) >>> 24);
+        assertEquals(0, negative.getRGB(0, 0) >>> 24);
+    }
+
+    @Test
+    void cacheIsInvalidatedAfterChunkUpdateAndEtagChanges() throws Exception {
+        RegionStore store = new RegionStore(tempDir, 8);
+        TileService tiles = new TileService(store, 8);
+        byte[] first = solidPixels(0xff102030);
+        byte[] second = solidPixels(0xff405060);
+
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, first)), 1L);
+        TileService.Tile before = tiles.getTile("w", "d:dim", 0, 0);
+        assertEquals(1, before.chunkCount());
+        TileService.Tile cached = tiles.getTile("w", "d:dim", 0, 0);
+        assertEquals(before.etag(), cached.etag());
+
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(1, 0, second)), 2L);
+        tiles.invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(0, 0)));
+        TileService.Tile afterAdd = tiles.getTile("w", "d:dim", 0, 0);
+        assertEquals(2, afterAdd.chunkCount());
+        assertNotEquals(before.etag(), afterAdd.etag());
+
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, second)), 3L);
+        tiles.invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(0, 0)));
+        TileService.Tile afterReplace = tiles.getTile("w", "d:dim", 0, 0);
+        assertNotEquals(afterAdd.etag(), afterReplace.etag());
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(afterReplace.png()));
+        assertEquals(0xff405060, image.getRGB(0, 0));
+
+        TileService.Tile other = tiles.getTile("w", "other:dim", 0, 0);
+        assertEquals(0, other.chunkCount());
+    }
+
+    @Test
+    void etagMatchingHandlesListsAndWeakTags() {
+        String etag = "\"abc\"";
+        assertTrue(TileService.etagMatches("\"abc\"", etag));
+        assertTrue(TileService.etagMatches("W/\"abc\"", etag));
+        assertTrue(TileService.etagMatches("\"other\", \"abc\"", etag));
+        assertTrue(TileService.etagMatches("*", etag));
+        assertFalse(TileService.etagMatches("\"other\"", etag));
+        assertFalse(TileService.etagMatches(null, etag));
+        assertFalse(TileService.etagMatches("\"abc\"", null));
+    }
+}

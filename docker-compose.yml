@@ -1,0 +1,18 @@
+services:
+  map-server:
+    build: .
+    image: multiplayer-map-server:local
+    restart: unless-stopped
+    environment:
+      MPMAP_PASSWORD: ${MPMAP_PASSWORD:?Set MPMAP_PASSWORD in .env or your shell}
+      MPMAP_STALE_AFTER_MINUTES: ${MPMAP_STALE_AFTER_MINUTES:-360}
+      MPMAP_RATE_LIMIT_PER_MINUTE: ${MPMAP_RATE_LIMIT_PER_MINUTE:-600}
+      # Set to "true" only when a reverse proxy overwrites X-Forwarded-For for every request.
+      MPMAP_TRUST_PROXY: "false"
+    ports:
+      - "8787:8787"
+    volumes:
+      - map-data:/data
+
+volumes:
+  map-data:

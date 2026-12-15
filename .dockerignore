@@ -1,0 +1,11 @@
+.git
+.gradle
+**/build
+mod
+docs
+run
+data
+server/data
+.env
+*.log
+*.md

@@ -1,0 +1,995 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Multiplayer Map</title>
+<style>
+  :root {
+    --bg: #0b1016;
+    --panel: #121820;
+    --panel-2: #18212c;
+    --line: #263445;
+    --text: #e8edf2;
+    --muted: #96a4b4;
+    --accent: #6cb6ff;
+    --accent-2: #ffd866;
+    --danger: #ff9c9c;
+    --ok: #8fe39a;
+    --radius: 10px;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); }
+  body { overflow: hidden; }
+  button, select, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, select:focus-visible, input:focus-visible, canvas:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+
+  /* Login */
+  .login-overlay {
+    position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 20px;
+    background:
+      radial-gradient(1000px 600px at 20% 10%, rgba(108, 182, 255, 0.14), transparent 60%),
+      radial-gradient(900px 600px at 85% 90%, rgba(255, 216, 102, 0.10), transparent 60%),
+      var(--bg);
+  }
+  .login-card {
+    width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 16px; padding: 28px 28px 22px; box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  }
+  .brand-mark { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center;
+    background: linear-gradient(145deg, #1c2f45, #101a26); border: 1px solid #2f4762; margin-bottom: 14px; }
+  .login-card h1 { margin: 0 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+  .login-card p { margin: 0 0 18px; color: var(--muted); line-height: 1.5; font-size: 14px; }
+  .login-card label { display: block; font-size: 13px; color: #c7d2de; margin: 0 0 6px; }
+  .login-card input[type="password"] {
+    width: 100%; height: 42px; padding: 0 12px; border-radius: 9px; border: 1px solid #304155;
+    background: #0c1219; margin-bottom: 12px;
+  }
+  .login-card input[type="password"]:focus { border-color: var(--accent); outline: none; }
+  .checkbox-row { display: flex; align-items: center; gap: 8px; margin: 2px 0 16px; color: var(--muted); font-size: 13px; }
+  .checkbox-row input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+  .primary-btn {
+    width: 100%; height: 42px; border: 0; border-radius: 9px; background: linear-gradient(180deg, #7cc2ff, #5aa7ef);
+    color: #06101a; font-weight: 700; letter-spacing: 0.01em;
+  }
+  .primary-btn:hover { filter: brightness(1.06); }
+  .primary-btn:disabled { opacity: 0.6; cursor: wait; }
+  .error { color: var(--danger) !important; min-height: 20px; margin: 12px 0 0 !important; font-size: 13px; }
+  .fineprint { color: #788797 !important; font-size: 12px !important; margin: 4px 0 0 !important; line-height: 1.45 !important; }
+
+  /* App shell */
+  #app { height: 100dvh; display: flex; flex-direction: column; min-height: 0; }
+  .topbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); z-index: 5;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: -0.01em; margin-right: 4px; white-space: nowrap; }
+  .brand svg { width: 26px; height: 26px; flex: none; }
+  .version-badge { font-size: 11px; font-weight: 600; color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: 1px 7px; margin-left: 2px; }
+  .topbar select {
+    height: 32px; max-width: 200px; padding: 0 24px 0 9px; border-radius: 8px; border: 1px solid #304155;
+    background: #0d141c; font-size: 13px;
+  }
+  .topbar select:disabled { opacity: 0.55; }
+  .spacer { flex: 1 1 8px; }
+  .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid #2f3f52; background: var(--panel-2);
+    color: var(--text); font-size: 13px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #202c3a; border-color: #40546c; }
+  .btn.icon { width: 32px; padding: 0; font-size: 18px; line-height: 1; }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover { color: var(--text); background: var(--panel-2); border-color: var(--line); }
+  .zoom-readout { min-width: 52px; text-align: center; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .map-wrap { position: relative; flex: 1 1 auto; min-height: 0; background: var(--bg); }
+  #map { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; user-select: none; }
+  #map.dragging { cursor: grabbing; }
+  .empty-state {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(440px, calc(100% - 32px));
+    background: rgba(18, 24, 32, 0.94); border: 1px solid var(--line); border-radius: 14px; padding: 22px 24px;
+    text-align: center; pointer-events: none; box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+  }
+  .empty-state h2 { margin: 0 0 8px; font-size: 17px; }
+  .empty-state p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+  .toast {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%); max-width: min(620px, calc(100% - 24px));
+    background: rgba(58, 29, 36, 0.96); border: 1px solid #8a3a45; color: #ffd0d0; padding: 8px 14px; border-radius: 9px;
+    font-size: 13px; z-index: 4; box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+  }
+  .statusbar {
+    display: flex; align-items: center; gap: 14px; padding: 6px 12px; background: var(--panel);
+    border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden;
+  }
+  .statusbar .grow { flex: 1; text-align: center; overflow: hidden; text-overflow: ellipsis; }
+  .statusbar .right { text-align: right; overflow: hidden; text-overflow: ellipsis; }
+  .statusbar .coords { font-variant-numeric: tabular-nums; color: #c9d4e0; }
+  @media (max-width: 760px) {
+    .brand .brand-name { display: none; }
+    .topbar select { max-width: 160px; }
+    .statusbar .grow { display: none; }
+    .btn .label-wide { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div id="login" class="login-overlay">
+  <form id="loginForm" class="login-card" autocomplete="off">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="30" height="30" fill="none">
+        <path d="M4 7.5 11.5 4l9 3.8L28 4v20.5L20.5 28l-9-3.8L4 28V7.5Z" fill="#1f4c62" stroke="#6cb6ff" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="m12 8.2 8.5 15.6M20.2 8.1 11.5 24" stroke="#8fe39a" stroke-width="1.2" opacity=".55"/>
+        <path d="M16 10.5c3 0 5.2 2.2 5.2 5 0 3.6-5.2 8-5.2 8s-5.2-4.4-5.2-8c0-2.8 2.2-5 5.2-5Z" fill="#f7fbff" stroke="#0a0f16" stroke-width="1.4"/>
+        <circle cx="16" cy="15.4" r="1.8" fill="#0b1420"/>
+      </svg>
+    </div>
+    <h1>Multiplayer Map</h1>
+    <p>A shared world map built by everyone exploring the server. Sign in with the password configured on your map server.</p>
+    <label for="password">Map server password</label>
+    <input id="password" name="password" type="password" maxlength="256" autocomplete="current-password" placeholder="Server password" required>
+    <div class="checkbox-row">
+      <input id="remember" type="checkbox" checked>
+      <label for="remember" style="margin:0;color:var(--muted);font-size:13px;">Keep me signed in in this tab</label>
+    </div>
+    <button class="primary-btn" id="connectBtn" type="submit">Open shared map</button>
+    <p id="loginError" class="error" role="alert" aria-live="polite"></p>
+    <p class="fineprint">The password is kept only in this browser tab and sent to this map server as a bearer token. Use HTTPS when the map server is reachable from the internet.</p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+        <path d="M4 7.5 11.5 4l9 3.8L28 4v20.5L20.5 28l-9-3.8L4 28V7.5Z" fill="#1f4c62" stroke="#6cb6ff" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="M16 10.5c3 0 5.2 2.2 5.2 5 0 3.6-5.2 8-5.2 8s-5.2-4.4-5.2-8c0-2.8 2.2-5 5.2-5Z" fill="#f7fbff" stroke="#0a0f16" stroke-width="1.4"/>
+        <circle cx="16" cy="15.4" r="1.8" fill="#0b1420"/>
+      </svg>
+      <span class="brand-name">Multiplayer Map</span>
+      <span id="serverVersion" class="version-badge">v–</span>
+    </div>
+    <select id="worldSelect" aria-label="World" title="Minecraft server / world"></select>
+    <select id="dimSelect" aria-label="Dimension" title="Dimension"></select>
+    <div class="spacer"></div>
+    <div class="toolbar">
+      <button class="btn icon" id="zoomOutBtn" type="button" title="Zoom out (-)" aria-label="Zoom out">−</button>
+      <span id="zoomLabel" class="zoom-readout" aria-live="off">100%</span>
+      <button class="btn icon" id="zoomInBtn" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
+      <button class="btn" id="fitBtn" type="button" title="Fit the explored area (0)">Fit</button>
+      <button class="btn" id="refreshBtn" type="button" title="Reload worlds and visible tiles">Refresh</button>
+      <button class="btn ghost" id="disconnectBtn" type="button" title="Sign out of this map server">Disconnect</button>
+    </div>
+  </header>
+
+  <main class="map-wrap" id="mapWrap">
+    <canvas id="map" tabindex="0" aria-label="Shared world map. Drag to pan, use the mouse wheel to zoom."></canvas>
+    <div id="emptyState" class="empty-state" hidden>
+      <h2 id="emptyTitle">No map data yet</h2>
+      <p id="emptyText">Join the Minecraft server with the Multiplayer Map mod installed and explore a little. Your chunks will appear here for everyone.</p>
+    </div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </main>
+
+  <footer class="statusbar">
+    <span id="cursorCoords" class="coords">X –  Z –</span>
+    <span id="tileInfo" class="grow"></span>
+    <span id="connectionStatus" class="right"></span>
+  </footer>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const API = 'api/v1/';
+  const TILE_SIZE = 256;
+  const MAX_TILES_PER_AXIS = 14;
+  const MIN_VIEW_SCALE = 0.125;
+  const MAX_VIEW_SCALE = 8;
+  const REVALIDATE_MS = 30000;
+  const TILE_CACHE_LIMIT = 320;
+  const WORLD_LIMIT = 30000000;
+  const PASSWORD_RE = /^[\x21-\x7e]{1,256}$/;
+  const STORAGE_TOKEN = 'mpmap.token';
+  const STORAGE_REMEMBER = 'mpmap.remember';
+  const DIM_NAMES = {
+    'minecraft:overworld': 'Overworld',
+    'minecraft:the_nether': 'The Nether',
+    'minecraft:the_end': 'The End'
+  };
+
+  const els = {
+    login: document.getElementById('login'),
+    loginForm: document.getElementById('loginForm'),
+    password: document.getElementById('password'),
+    remember: document.getElementById('remember'),
+    connectBtn: document.getElementById('connectBtn'),
+    loginError: document.getElementById('loginError'),
+    app: document.getElementById('app'),
+    canvas: document.getElementById('map'),
+    mapWrap: document.getElementById('mapWrap'),
+    worldSelect: document.getElementById('worldSelect'),
+    dimSelect: document.getElementById('dimSelect'),
+    zoomLabel: document.getElementById('zoomLabel'),
+    zoomInBtn: document.getElementById('zoomInBtn'),
+    zoomOutBtn: document.getElementById('zoomOutBtn'),
+    fitBtn: document.getElementById('fitBtn'),
+    refreshBtn: document.getElementById('refreshBtn'),
+    disconnectBtn: document.getElementById('disconnectBtn'),
+    emptyState: document.getElementById('emptyState'),
+    emptyTitle: document.getElementById('emptyTitle'),
+    emptyText: document.getElementById('emptyText'),
+    toast: document.getElementById('toast'),
+    cursorCoords: document.getElementById('cursorCoords'),
+    tileInfo: document.getElementById('tileInfo'),
+    connectionStatus: document.getElementById('connectionStatus'),
+    serverVersion: document.getElementById('serverVersion')
+  };
+  const ctx = els.canvas.getContext('2d');
+
+  const state = {
+    token: '',
+    connected: false,
+    version: '',
+    worlds: [],
+    world: '',
+    dim: '',
+    dimMeta: null,
+    hasView: false,
+    centerX: 0,
+    centerZ: 0,
+    scale: 1,
+    cssW: 800,
+    cssH: 600,
+    dpr: 1,
+    epoch: 0,
+    tiles: new Map(),
+    dirty: false,
+    raf: 0,
+    fallbackTimer: 0,
+    dragging: false,
+    pointerId: -1,
+    lastPointerX: 0,
+    lastPointerY: 0,
+    periodicTimer: 0,
+    periodicCount: 0,
+    toastTimer: 0,
+    lastTileErrorAt: 0,
+    lastTileInfo: '',
+    connecting: false
+  };
+
+  // ------------------------------------------------------------------ helpers
+
+  function dimLabel(id) {
+    if (DIM_NAMES[id]) return DIM_NAMES[id];
+    let path = id.includes(':') ? id.slice(id.indexOf(':') + 1) : id;
+    return path.replace(/[_/]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  }
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function storageGet(key) {
+    try { return sessionStorage.getItem(key); } catch (_) { return null; }
+  }
+  function storageSet(key, value) {
+    try { if (value === null) sessionStorage.removeItem(key); else sessionStorage.setItem(key, value); } catch (_) {}
+  }
+
+  function showToast(message) {
+    if (!message) return;
+    els.toast.textContent = message;
+    els.toast.hidden = false;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => { els.toast.hidden = true; }, 7000);
+  }
+
+  function hideToast() {
+    clearTimeout(state.toastTimer);
+    els.toast.hidden = true;
+  }
+
+  function setLoginError(message) { els.loginError.textContent = message || ''; }
+
+  function setConnecting(busy) {
+    state.connecting = busy;
+    els.connectBtn.disabled = busy;
+    els.connectBtn.textContent = busy ? 'Connecting…' : 'Open shared map';
+  }
+
+  async function errorFromResponse(res) {
+    let detail = '';
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') detail = data.error;
+    } catch (_) { /* not JSON */ }
+    return detail ? `Map server error (HTTP ${res.status}): ${detail}` : `Map server error (HTTP ${res.status})`;
+  }
+
+  async function apiFetch(path, params) {
+    if (!state.token) throw new Error('Map server password is not set.');
+    const url = new URL(API + path, window.location.href);
+    if (params) url.search = new URLSearchParams(params).toString();
+    let res;
+    try {
+      res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token }, cache: 'no-store' });
+    } catch (_) {
+      throw new Error('Could not reach the map server.');
+    }
+    if (res.status === 401) {
+      if (state.connected) {
+        disconnect('The map server rejected the password. Please sign in again.');
+      }
+      throw new Error('Incorrect map server password.');
+    }
+    if (!res.ok) throw new Error(await errorFromResponse(res));
+    try {
+      return await res.json();
+    } catch (_) {
+      throw new Error('The map server returned an invalid response.');
+    }
+  }
+
+  function updateZoomLabel() {
+    els.zoomLabel.textContent = Math.round(state.scale * 100) + '%';
+  }
+
+  function minScale() {
+    const largest = Math.max(state.cssW || 800, state.cssH || 600);
+    return Math.max(MIN_VIEW_SCALE, largest / (TILE_SIZE * MAX_TILES_PER_AXIS));
+  }
+
+  function clampScale(scale) {
+    return Math.min(MAX_VIEW_SCALE, Math.max(minScale(), scale));
+  }
+
+  function boundCenter() {
+    state.centerX = Math.max(-WORLD_LIMIT, Math.min(WORLD_LIMIT, state.centerX));
+    state.centerZ = Math.max(-WORLD_LIMIT, Math.min(WORLD_LIMIT, state.centerZ));
+  }
+
+  function fitView() {
+    const meta = state.dimMeta;
+    if (!meta || !Number.isFinite(meta.centerX) || !Number.isFinite(meta.centerZ)) {
+      state.centerX = 0;
+      state.centerZ = 0;
+      state.scale = clampScale(1);
+      updateZoomLabel();
+      return;
+    }
+    state.centerX = meta.centerX;
+    state.centerZ = meta.centerZ;
+    const width = Math.max(TILE_SIZE, meta.maxX - meta.minX);
+    const height = Math.max(TILE_SIZE, meta.maxZ - meta.minZ);
+    let scale = Math.min((state.cssW * 0.82) / width, (state.cssH * 0.82) / height);
+    if (!Number.isFinite(scale) || scale <= 0) scale = 1;
+    scale = Math.min(2.0, Math.max(minScale(), scale));
+    state.scale = clampScale(scale);
+    updateZoomLabel();
+  }
+
+  function resizeCanvas() {
+    const rect = els.canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(1, Math.round(rect.width));
+    const cssH = Math.max(1, Math.round(rect.height));
+    state.cssW = cssW;
+    state.cssH = cssH;
+    state.dpr = dpr;
+    const pixelW = Math.round(cssW * dpr);
+    const pixelH = Math.round(cssH * dpr);
+    if (els.canvas.width !== pixelW || els.canvas.height !== pixelH) {
+      els.canvas.width = pixelW;
+      els.canvas.height = pixelH;
+    }
+    if (state.connected) {
+      const clamped = clampScale(state.scale);
+      if (clamped !== state.scale) {
+        state.scale = clamped;
+        updateZoomLabel();
+      }
+    }
+  }
+
+  function scheduleRender() {
+    if (state.dirty || !state.connected) return;
+    state.dirty = true;
+    let finished = false;
+    const run = () => {
+      if (finished) return;
+      finished = true;
+      if (state.raf) {
+        cancelAnimationFrame(state.raf);
+        state.raf = 0;
+      }
+      clearTimeout(state.fallbackTimer);
+      state.fallbackTimer = 0;
+      render();
+    };
+    state.raf = requestAnimationFrame(run);
+    // Background tabs and embedded views may throttle rAF; a short timer keeps the map responsive.
+    state.fallbackTimer = setTimeout(run, 60);
+  }
+
+  function setTileInfo(text) {
+    if (state.lastTileInfo !== text) {
+      state.lastTileInfo = text;
+      els.tileInfo.textContent = text;
+    }
+  }
+
+  // ------------------------------------------------------------------ worlds and selectors
+
+  function updateEmptyState() {
+    if (!state.connected) return;
+    if (!state.worlds.length) {
+      els.emptyState.hidden = false;
+      els.emptyTitle.textContent = 'No map data yet';
+      els.emptyText.textContent = 'Join the Minecraft server with the Multiplayer Map mod installed and explore a little. Your chunks will appear here for everyone.';
+      return;
+    }
+    if (!state.dim || !state.dimMeta) {
+      els.emptyState.hidden = false;
+      els.emptyTitle.textContent = 'No dimensions yet';
+      els.emptyText.textContent = 'This world does not have any uploaded map tiles yet.';
+      return;
+    }
+    els.emptyState.hidden = true;
+  }
+
+  function applySelection(options) {
+    const fit = Boolean(options && options.fit);
+    const fitWhenChanged = Boolean(options && options.fitWhenChanged);
+    const previousWorld = state.world;
+    const previousDim = state.dim;
+
+    els.worldSelect.replaceChildren();
+    els.dimSelect.replaceChildren();
+    els.worldSelect.disabled = state.worlds.length === 0;
+    els.dimSelect.disabled = true;
+
+    if (!state.worlds.length) {
+      els.worldSelect.add(new Option('No worlds yet', ''));
+      els.dimSelect.add(new Option('No dimensions yet', ''));
+      state.world = '';
+      state.dim = '';
+      state.dimMeta = null;
+      state.epoch++;
+      updateEmptyState();
+      updateStatus();
+      scheduleRender();
+      return;
+    }
+
+    for (const world of state.worlds) {
+      const dims = Array.isArray(world.dimensions) ? world.dimensions : [];
+      const chunks = dims.reduce((total, dim) => total + (Number(dim.chunks) || 0), 0);
+      els.worldSelect.add(new Option(`${world.world} · ${chunks.toLocaleString()}`, world.world));
+    }
+    let world = state.worlds.find(candidate => candidate.world === state.world);
+    if (!world) world = state.worlds.find(candidate => candidate.world === 'minecraft-server');
+    if (!world) world = state.worlds[0];
+    state.world = world.world;
+    els.worldSelect.value = state.world;
+
+    const dims = Array.isArray(world.dimensions) ? world.dimensions : [];
+    els.dimSelect.disabled = dims.length === 0;
+    if (!dims.length) {
+      els.dimSelect.add(new Option('No dimensions yet', ''));
+      state.dim = '';
+      state.dimMeta = null;
+      if (previousWorld !== state.world || previousDim !== '') state.epoch++;
+      updateEmptyState();
+      updateStatus();
+      scheduleRender();
+      return;
+    }
+    for (const dim of dims) {
+      els.dimSelect.add(new Option(`${dimLabel(dim.dimension)} · ${Number(dim.chunks).toLocaleString()}`, dim.dimension));
+    }
+    let picked = dims.find(dim => dim.dimension === state.dim);
+    if (!picked) picked = dims.find(dim => dim.dimension === 'minecraft:overworld');
+    if (!picked) picked = dims[0];
+    state.dim = picked.dimension;
+    state.dimMeta = picked;
+    els.dimSelect.value = state.dim;
+
+    const selectionChanged = previousWorld !== state.world || previousDim !== state.dim;
+    if (fit || (fitWhenChanged && (selectionChanged || !state.hasView))) {
+      fitView();
+      state.epoch++;
+    } else if (selectionChanged) {
+      state.epoch++;
+    }
+    state.hasView = true;
+    updateEmptyState();
+    updateStatus();
+    scheduleRender();
+  }
+
+  function updateStatus() {
+    els.connectionStatus.textContent = state.version
+      ? `Connected · protocol 1 · server v${state.version}`
+      : 'Connected';
+  }
+
+  async function refreshWorlds(options) {
+    if (!state.connected) return;
+    const data = await apiFetch('worlds');
+    state.worlds = Array.isArray(data.worlds) ? data.worlds : [];
+    applySelection(options || {});
+  }
+
+  // ------------------------------------------------------------------ tiles
+
+  function tileKey(rx, rz) {
+    return `${state.world}\u0000${state.dim}\u0000${rx},${rz}`;
+  }
+
+  function pruneTileCache() {
+    if (state.tiles.size <= TILE_CACHE_LIMIT) return;
+    const candidates = [];
+    for (const [key, tile] of state.tiles) {
+      if (!tile.loading) candidates.push([key, tile]);
+    }
+    candidates.sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    const target = TILE_CACHE_LIMIT - 32;
+    for (let i = 0; i < candidates.length && state.tiles.size > target; i++) {
+      const [key, tile] = candidates[i];
+      if (tile.bitmap) tile.bitmap.close();
+      tile.bitmap = null;
+      state.tiles.delete(key);
+    }
+  }
+
+  function clearTiles() {
+    for (const tile of state.tiles.values()) {
+      if (tile.bitmap) tile.bitmap.close();
+      tile.bitmap = null;
+    }
+    state.tiles.clear();
+    state.lastTileInfo = '';
+    els.tileInfo.textContent = '';
+  }
+
+  function requestTile(rx, rz, now) {
+    const key = tileKey(rx, rz);
+    let tile = state.tiles.get(key);
+    if (!tile) {
+      tile = { bitmap: null, etag: null, loading: false, lastVerified: 0, lastUsed: now, errorCount: 0, nextRetry: 0 };
+      state.tiles.set(key, tile);
+    }
+    tile.lastUsed = now;
+    if (tile.loading || now < tile.nextRetry) return tile;
+    if (tile.bitmap && now - tile.lastVerified < REVALIDATE_MS) return tile;
+
+    tile.loading = true;
+    const epoch = state.epoch;
+    const world = state.world;
+    const dim = state.dim;
+    const token = state.token;
+    const url = new URL(API + 'tile', window.location.href);
+    url.search = new URLSearchParams({ world, dimension: dim, rx: String(rx), rz: String(rz) }).toString();
+    const headers = { Authorization: 'Bearer ' + token };
+    if (tile.etag) headers['If-None-Match'] = tile.etag;
+
+    fetch(url, { headers, cache: 'no-store' }).then(async res => {
+      if (res.status === 401) {
+        disconnect('The map server rejected the password. Please sign in again.');
+        throw new Error('Map server password was rejected.');
+      }
+      if (res.status === 304) {
+        if (!tile.bitmap) {
+          tile.etag = null;
+          tile.nextRetry = 0;
+          return;
+        }
+        tile.lastVerified = Date.now();
+        tile.errorCount = 0;
+        return;
+      }
+      if (!res.ok) throw new Error(await errorFromResponse(res));
+      const type = (res.headers.get('Content-Type') || '').toLowerCase();
+      if (!type.startsWith('image/png')) throw new Error('Map server returned an invalid tile.');
+      const blob = await res.blob();
+      const bitmap = await createImageBitmap(blob);
+      if (bitmap.width !== TILE_SIZE || bitmap.height !== TILE_SIZE) {
+        bitmap.close();
+        throw new Error('Map server returned a tile with unexpected dimensions.');
+      }
+      if (epoch !== state.epoch) {
+        bitmap.close();
+        return;
+      }
+      if (tile.bitmap) tile.bitmap.close();
+      tile.bitmap = bitmap;
+      tile.etag = res.headers.get('ETag');
+      tile.lastVerified = Date.now();
+      tile.errorCount = 0;
+      tile.nextRetry = 0;
+      pruneTileCache();
+      scheduleRender();
+    }).catch(err => {
+      if (epoch !== state.epoch) return;
+      tile.errorCount++;
+      tile.nextRetry = Date.now() + Math.min(60000, 2000 * (2 ** Math.min(tile.errorCount, 5)));
+      const nowMs = Date.now();
+      if (nowMs - state.lastTileErrorAt > 15000) {
+        state.lastTileErrorAt = nowMs;
+        showToast(err && err.message ? err.message : 'Could not load a map tile.');
+      }
+    }).finally(() => {
+      tile.loading = false;
+    });
+    return tile;
+  }
+
+  // ------------------------------------------------------------------ rendering
+
+  function render() {
+    state.raf = 0;
+    state.dirty = false;
+    if (!state.connected) return;
+    if (state.cssW <= 1 || state.cssH <= 1) resizeCanvas();
+
+    const w = state.cssW;
+    const h = state.cssH;
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#0b1016';
+    ctx.fillRect(0, 0, w, h);
+
+    if (!state.world || !state.dim) {
+      setTileInfo('');
+      return;
+    }
+
+    const scale = state.scale;
+    const originX = w / 2 - state.centerX * scale;
+    const originY = h / 2 - state.centerZ * scale;
+    const spacing = TILE_SIZE * scale;
+
+    // Subtle tile grid marks unexplored space without distracting from explored terrain.
+    if (spacing >= 22) {
+      const minRx = Math.floor((state.centerX - (w / 2 + 4) / scale) / TILE_SIZE);
+      const maxRx = Math.floor((state.centerX + (w / 2 + 4) / scale) / TILE_SIZE);
+      const minRz = Math.floor((state.centerZ - (h / 2 + 4) / scale) / TILE_SIZE);
+      const maxRz = Math.floor((state.centerZ + (h / 2 + 4) / scale) / TILE_SIZE);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let rx = minRx; rx <= maxRx + 1; rx++) {
+        const x = Math.round(originX + rx * spacing) + 0.5;
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      for (let rz = minRz; rz <= maxRz + 1; rz++) {
+        const y = Math.round(originY + rz * spacing) + 0.5;
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+    }
+
+    const minRx = Math.floor((state.centerX - (w / 2 + 4) / scale) / TILE_SIZE);
+    const maxRx = Math.floor((state.centerX + (w / 2 + 4) / scale) / TILE_SIZE);
+    const minRz = Math.floor((state.centerZ - (h / 2 + 4) / scale) / TILE_SIZE);
+    const maxRz = Math.floor((state.centerZ + (h / 2 + 4) / scale) / TILE_SIZE);
+    const now = Date.now();
+    let drawn = 0;
+    let loading = 0;
+    for (let rz = minRz; rz <= maxRz; rz++) {
+      for (let rx = minRx; rx <= maxRx; rx++) {
+        if (Math.abs(rx) > 117188 || Math.abs(rz) > 117188) continue;
+        const tile = requestTile(rx, rz, now);
+        if (!tile.bitmap) {
+          if (tile.loading) loading++;
+          continue;
+        }
+        const x0 = Math.round(originX + rx * spacing);
+        const y0 = Math.round(originY + rz * spacing);
+        const x1 = Math.round(originX + (rx + 1) * spacing);
+        const y1 = Math.round(originY + (rz + 1) * spacing);
+        ctx.drawImage(tile.bitmap, x0, y0, x1 - x0, y1 - y0);
+        drawn++;
+      }
+    }
+    if (drawn > 0) setTileInfo(`${drawn} tile${drawn === 1 ? '' : 's'} visible`);
+    else if (loading > 0) setTileInfo('Loading map tiles…');
+    else setTileInfo('No uploaded tiles in this view - pan or zoom out');
+  }
+
+  // ------------------------------------------------------------------ interaction
+
+  function zoomAt(mx, my, factor) {
+    const w = state.cssW;
+    const h = state.cssH;
+    const worldX = state.centerX + (mx - w / 2) / state.scale;
+    const worldZ = state.centerZ + (my - h / 2) / state.scale;
+    const target = clampScale(state.scale * factor);
+    if (Math.abs(target - state.scale) < 1e-6) return;
+    state.scale = target;
+    state.centerX = worldX - (mx - w / 2) / target;
+    state.centerZ = worldZ - (my - h / 2) / target;
+    boundCenter();
+    updateZoomLabel();
+    scheduleRender();
+  }
+
+  function updateCursor(mx, my) {
+    const worldX = state.centerX + (mx - state.cssW / 2) / state.scale;
+    const worldZ = state.centerZ + (my - state.cssH / 2) / state.scale;
+    const bx = Math.floor(worldX);
+    const bz = Math.floor(worldZ);
+    els.cursorCoords.textContent = `X ${bx.toLocaleString()}  Z ${bz.toLocaleString()}  ·  Chunk ${Math.floor(bx / 16)}, ${Math.floor(bz / 16)}`;
+  }
+
+  function canvasPoint(event) {
+    const rect = els.canvas.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  els.canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    state.dragging = true;
+    state.pointerId = event.pointerId;
+    state.lastPointerX = event.clientX;
+    state.lastPointerY = event.clientY;
+    state.draggedSinceDown = false;
+    els.canvas.setPointerCapture(event.pointerId);
+    els.canvas.classList.add('dragging');
+    els.canvas.focus({ preventScroll: true });
+  });
+
+  els.canvas.addEventListener('pointermove', event => {
+    const point = canvasPoint(event);
+    updateCursor(point.x, point.y);
+    if (!state.dragging || event.pointerId !== state.pointerId) return;
+    const dx = event.clientX - state.lastPointerX;
+    const dy = event.clientY - state.lastPointerY;
+    if (Math.abs(dx) + Math.abs(dy) > 0) state.draggedSinceDown = true;
+    state.lastPointerX = event.clientX;
+    state.lastPointerY = event.clientY;
+    state.centerX -= dx / state.scale;
+    state.centerZ -= dy / state.scale;
+    boundCenter();
+    scheduleRender();
+  });
+
+  function endDrag(event) {
+    if (!state.dragging || (event && event.pointerId !== state.pointerId)) return;
+    state.dragging = false;
+    state.pointerId = -1;
+    els.canvas.classList.remove('dragging');
+  }
+  els.canvas.addEventListener('pointerup', endDrag);
+  els.canvas.addEventListener('pointercancel', endDrag);
+  els.canvas.addEventListener('lostpointercapture', () => {
+    state.dragging = false;
+    els.canvas.classList.remove('dragging');
+  });
+  els.canvas.addEventListener('pointerleave', () => {
+    if (!state.dragging) els.cursorCoords.textContent = 'X –  Z –';
+  });
+
+  els.canvas.addEventListener('wheel', event => {
+    event.preventDefault();
+    const point = canvasPoint(event);
+    const unit = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? state.cssH : 1);
+    const factor = Math.exp(-event.deltaY * unit * 0.0015);
+    zoomAt(point.x, point.y, factor);
+    updateCursor(point.x, point.y);
+  }, { passive: false });
+
+  window.addEventListener('keydown', event => {
+    if (!state.connected) return;
+    const tag = event.target && event.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const step = Math.max(32, Math.min(state.cssW, state.cssH) * 0.12) / state.scale;
+    switch (event.key) {
+      case 'ArrowLeft': case 'a': case 'A':
+        state.centerX -= step; boundCenter(); scheduleRender(); event.preventDefault(); break;
+      case 'ArrowRight': case 'd': case 'D':
+        state.centerX += step; boundCenter(); scheduleRender(); event.preventDefault(); break;
+      case 'ArrowUp': case 'w': case 'W':
+        state.centerZ -= step; boundCenter(); scheduleRender(); event.preventDefault(); break;
+      case 'ArrowDown': case 's': case 'S':
+        state.centerZ += step; boundCenter(); scheduleRender(); event.preventDefault(); break;
+      case '+': case '=':
+        zoomAt(state.cssW / 2, state.cssH / 2, 1.25); event.preventDefault(); break;
+      case '-': case '_':
+        zoomAt(state.cssW / 2, state.cssH / 2, 0.8); event.preventDefault(); break;
+      case '0':
+        fitView(); scheduleRender(); event.preventDefault(); break;
+      default:
+        break;
+    }
+  });
+
+  els.zoomInBtn.addEventListener('click', () => zoomAt(state.cssW / 2, state.cssH / 2, 1.25));
+  els.zoomOutBtn.addEventListener('click', () => zoomAt(state.cssW / 2, state.cssH / 2, 0.8));
+  els.fitBtn.addEventListener('click', () => { fitView(); scheduleRender(); });
+  els.refreshBtn.addEventListener('click', async () => {
+    els.refreshBtn.disabled = true;
+    try {
+      for (const tile of state.tiles.values()) tile.lastVerified = 0;
+      await refreshWorlds({ fit: false });
+      scheduleRender();
+    } catch (err) {
+      if (state.connected) showToast(err.message || 'Could not refresh map data.');
+    } finally {
+      els.refreshBtn.disabled = false;
+    }
+  });
+  els.disconnectBtn.addEventListener('click', () => disconnect(''));
+
+  els.worldSelect.addEventListener('change', () => {
+    state.world = els.worldSelect.value;
+    state.dim = '';
+    state.hasView = false;
+    applySelection({ fit: true });
+  });
+  els.dimSelect.addEventListener('change', () => {
+    state.dim = els.dimSelect.value;
+    const world = state.worlds.find(candidate => candidate.world === state.world);
+    state.dimMeta = world && Array.isArray(world.dimensions)
+      ? world.dimensions.find(dim => dim.dimension === state.dim) || null : null;
+    state.epoch++;
+    fitView();
+    updateEmptyState();
+    scheduleRender();
+  });
+
+  // ------------------------------------------------------------------ session lifecycle
+
+  function startPeriodic() {
+    clearInterval(state.periodicTimer);
+    state.periodicCount = 0;
+    state.periodicTimer = setInterval(async () => {
+      if (!state.connected) return;
+      state.periodicCount++;
+      scheduleRender(); // triggers conditional tile revalidation after REVALIDATE_MS
+      if (state.periodicCount % 6 === 0) {
+        try {
+          await refreshWorlds({ fit: false });
+        } catch (err) {
+          if (state.connected) showToast(err.message || 'Could not refresh map data.');
+        }
+      }
+    }, 10000);
+  }
+
+  async function connect(password, remember) {
+    if (!PASSWORD_RE.test(password)) {
+      throw new Error('Password must be 1-256 printable ASCII characters without spaces.');
+    }
+    state.token = password;
+    try {
+      const info = await apiFetch('info');
+      if (Number(info.protocol) !== 1) {
+        throw new Error(`Map server uses protocol ${info.protocol}, but this viewer needs protocol 1.`);
+      }
+      const worldsData = await apiFetch('worlds');
+      state.version = String(info.version || 'dev');
+      state.worlds = Array.isArray(worldsData.worlds) ? worldsData.worlds : [];
+      state.connected = true;
+      state.world = '';
+      state.dim = '';
+      state.dimMeta = null;
+      state.hasView = false;
+      state.epoch++;
+      clearTiles();
+      storageSet(STORAGE_TOKEN, remember ? password : null);
+      storageSet(STORAGE_REMEMBER, remember ? '1' : '0');
+      els.serverVersion.textContent = `v${state.version}`;
+      els.login.hidden = true;
+      els.app.hidden = false;
+      resizeCanvas();
+      // Keep browser autofill/password managers from holding onto a stale value.
+      els.password.value = '';
+      setLoginError('');
+      applySelection({ fit: true });
+      startPeriodic();
+    } catch (err) {
+      state.connected = false;
+      state.token = '';
+      state.version = '';
+      throw err;
+    }
+  }
+
+  function disconnect(message) {
+    state.connected = false;
+    state.token = '';
+    state.version = '';
+    state.epoch++;
+    state.worlds = [];
+    state.world = '';
+    state.dim = '';
+    state.dimMeta = null;
+    state.hasView = false;
+    state.dragging = false;
+    state.dirty = false;
+    cancelAnimationFrame(state.raf);
+    state.raf = 0;
+    clearTimeout(state.fallbackTimer);
+    state.fallbackTimer = 0;
+    clearInterval(state.periodicTimer);
+    state.periodicTimer = 0;
+    clearTiles();
+    hideToast();
+    clearTimeout(state.toastTimer);
+    els.canvas.classList.remove('dragging');
+    els.app.hidden = true;
+    els.login.hidden = false;
+    els.password.value = '';
+    els.cursorCoords.textContent = 'X –  Z –';
+    els.tileInfo.textContent = '';
+    els.loginError.textContent = message || '';
+    state.lastTileInfo = '';
+    // Signing out always clears the stored tab token so a page reload cannot resume it.
+    storageSet(STORAGE_TOKEN, null);
+    els.password.focus();
+  }
+
+  els.loginForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (state.connecting) return;
+    const password = els.password.value;
+    const remember = els.remember.checked;
+    setLoginError('');
+    setConnecting(true);
+    try {
+      await connect(password, remember);
+    } catch (err) {
+      setLoginError(err && err.message ? err.message : 'Could not connect to the map server.');
+      els.password.focus();
+      els.password.select();
+    } finally {
+      setConnecting(false);
+    }
+  });
+
+  if ('ResizeObserver' in window) {
+    new ResizeObserver(() => {
+      if (!state.connected) return;
+      resizeCanvas();
+      scheduleRender();
+    }).observe(els.mapWrap);
+  } else {
+    window.addEventListener('resize', () => {
+      if (!state.connected) return;
+      resizeCanvas();
+      scheduleRender();
+    });
+  }
+
+  // Auto-resume a remembered tab session.
+  const rememberedToken = storageGet(STORAGE_TOKEN);
+  const remembered = storageGet(STORAGE_REMEMBER) !== '0';
+  els.remember.checked = remembered;
+  if (rememberedToken) {
+    setConnecting(true);
+    connect(rememberedToken, true).catch(err => {
+      storageSet(STORAGE_TOKEN, null);
+      setLoginError(err && err.message ? err.message : 'Could not restore your session. Please sign in again.');
+      els.password.focus();
+    }).finally(() => setConnecting(false));
+  } else {
+    els.password.focus();
+  }
+})();
+</script>
+</body>
+</html>
