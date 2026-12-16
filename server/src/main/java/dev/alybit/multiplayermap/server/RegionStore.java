@@ -93,9 +93,34 @@ public final class RegionStore {
     private record DimKey(String world, String dimension) {
     }
 
+    /**
+     * Thrown when a batch wrote some regions and then failed on a later one. The regions in
+     * {@link #writtenRegions()} were committed and must still have their derived caches
+     * invalidated by the caller; the dimension's stats cache is dropped so it rescans disk.
+     */
+    public static final class PartialWriteException extends UncheckedIOException {
+        private final Set<RegionKey> writtenRegions;
+
+        PartialWriteException(String message, IOException cause, Set<RegionKey> writtenRegions) {
+            super(message, cause);
+            this.writtenRegions = Set.copyOf(writtenRegions);
+        }
+
+        public Set<RegionKey> writtenRegions() {
+            return writtenRegions;
+        }
+    }
+
+    private static final int LOCK_STRIPES = 64;
+
     private final Path dataDir;
     private final Map<Path, byte[]> cache;
-    private final ConcurrentHashMap<Path, ReentrantLock> locks = new ConcurrentHashMap<>();
+    /**
+     * Fixed-size lock striping for region file access. Paths hashing to the same stripe simply
+     * serialize with each other; the registry never grows with request history.
+     */
+    private final ReentrantLock[] regionLocks = new ReentrantLock[LOCK_STRIPES];
+
     private final Map<DimKey, DimStats> statsCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<DimKey, Object> dimLocks = new ConcurrentHashMap<>();
 
@@ -107,6 +132,9 @@ public final class RegionStore {
             throw new IllegalArgumentException("regionCacheSize must be at least 1");
         }
         this.dataDir = dataDir;
+        for (int i = 0; i < regionLocks.length; i++) {
+            regionLocks[i] = new ReentrantLock();
+        }
         this.cache = new LinkedHashMap<>(16, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Path, byte[]> eldest) {
@@ -184,7 +212,11 @@ public final class RegionStore {
                     }
                 } catch (IOException e) {
                     cacheRemove(path);
-                    throw new UncheckedIOException("Failed to store region " + region.rx() + "," + region.rz(), e);
+                    // Partial writes may have reached disk. Drop cached stats so the next read
+                    // rescans, and tell the caller which regions were already committed.
+                    statsCache.remove(dimKey);
+                    throw new PartialWriteException(
+                            "Failed to store region " + region.rx() + "," + region.rz(), e, changed);
                 } finally {
                     lock.unlock();
                 }
@@ -277,6 +309,30 @@ public final class RegionStore {
         }
         worlds.sort(String::compareTo);
         return worlds;
+    }
+
+    /**
+     * Region coordinates that have a region file for this dimension. Used to build the
+     * low-resolution overview image without loading every file into memory at once.
+     */
+    List<int[]> listStoredRegions(String world, String dimension) {
+        requireValidWorldAndDimension(world, dimension);
+        Path dimDir = dimDir(world, dimension);
+        if (!Files.isDirectory(dimDir)) {
+            return List.of();
+        }
+        List<int[]> regions = new ArrayList<>();
+        try (Stream<Path> files = Files.list(dimDir)) {
+            files.filter(Files::isRegularFile).forEach(path -> {
+                int[] coords = parseRegionFileCoords(path.getFileName().toString());
+                if (coords != null) {
+                    regions.add(coords);
+                }
+            });
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to list regions", e);
+        }
+        return regions;
     }
 
     /** Dimensions that currently have stored chunks for a world, sorted by name. */
@@ -494,7 +550,7 @@ public final class RegionStore {
     }
 
     private ReentrantLock lockFor(Path path) {
-        return locks.computeIfAbsent(path, ignored -> new ReentrantLock());
+        return regionLocks[(path.hashCode() & 0x7fffffff) % LOCK_STRIPES];
     }
 
     private Path worldDir(String world) {

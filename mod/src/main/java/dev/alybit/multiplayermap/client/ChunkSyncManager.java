@@ -55,6 +55,8 @@ public final class ChunkSyncManager {
 
     private static final class RegionState {
         long fetchedAtMillis = -1L;
+        /** Incremented whenever an upload acknowledgment writes metadata into this region. */
+        long writeRevision;
         final Map<Long, ServerChunk> chunks = new HashMap<>();
     }
 
@@ -89,8 +91,10 @@ public final class ChunkSyncManager {
 
     private String world = "";
     private String dimension = "";
-    private long session;
+    /** Volatile so queued worker tasks can refuse to start after a session/config change. */
+    private volatile long session;
     private int tickCounter;
+    private int uploadBatchLimit = MAX_UPLOAD_BATCH;
     private int uploadFailures;
     private int freshnessFailures;
     private boolean uploadInFlight;
@@ -128,6 +132,7 @@ public final class ChunkSyncManager {
         lastInfoFetchAtMillis = 0L;
         uploadFailures = 0;
         freshnessFailures = 0;
+        uploadBatchLimit = MAX_UPLOAD_BATCH;
         tickCounter = 0;
     }
 
@@ -266,7 +271,9 @@ public final class ChunkSyncManager {
             if (tc.uploading) {
                 continue;
             }
-            if (tc.snapshot != null && now < tc.nextCaptureAtMillis) {
+            // Failed first captures (snapshot == null) push nextCaptureAt forward too, so honor it
+            // for every tracked chunk rather than hot-looping unavailable chunks every tick.
+            if (now < tc.nextCaptureAtMillis) {
                 continue;
             }
             budget--;
@@ -392,8 +399,13 @@ public final class ChunkSyncManager {
             }
         }
         List<int[]> payload = new ArrayList<>(requested.size());
+        List<RegionState> expectedStates = new ArrayList<>(requested.size());
+        List<Long> expectedRevisions = new ArrayList<>(requested.size());
         for (RegionKey region : requested) {
             payload.add(new int[]{region.rx(), region.rz()});
+            RegionState state = regions.computeIfAbsent(region, ignored -> new RegionState());
+            expectedStates.add(state);
+            expectedRevisions.add(state.writeRevision);
         }
 
         freshnessInFlight = true;
@@ -416,14 +428,22 @@ public final class ChunkSyncManager {
                     if (previousStaleAfter != result.staleAfterSeconds()) {
                         resetCheckSchedules();
                     }
-                    for (RegionKey region : requested) {
-                        RegionState state = regions.computeIfAbsent(region, ignored -> new RegionState());
-                        state.fetchedAtMillis = nowMillis;
-                        state.chunks.clear();
+                    for (int i = 0; i < requested.size(); i++) {
+                        RegionKey region = requested.get(i);
+                        RegionState current = regions.get(region);
+                        if (current != expectedStates.get(i)
+                                || current.writeRevision != expectedRevisions.get(i).longValue()) {
+                            // An upload acknowledgment changed this region while freshness was in
+                            // flight. Keep the newer acknowledged metadata; fetchedAt stays stale
+                            // so the next pump refetches instead of overwriting it with older data.
+                            continue;
+                        }
+                        current.fetchedAtMillis = nowMillis;
+                        current.chunks.clear();
                         MapApiClient.RegionFreshness fresh = result.regions().get(MapMath.regionKey(region.rx(), region.rz()));
                         if (fresh != null) {
                             for (MapApiClient.ServerChunk sc : fresh.chunks().values()) {
-                                state.chunks.put(MapMath.chunkKey(sc.x(), sc.z()),
+                                current.chunks.put(MapMath.chunkKey(sc.x(), sc.z()),
                                         new ServerChunk(sc.updatedAt(), sc.hash()));
                             }
                         }
@@ -451,7 +471,7 @@ public final class ChunkSyncManager {
         if (uploadInFlight || now < uploadBackoffUntil || now < nextUploadAt || uploadQueue.isEmpty()) {
             return;
         }
-        int maxBatch = MAX_UPLOAD_BATCH;
+        int maxBatch = Math.min(MAX_UPLOAD_BATCH, Math.max(1, uploadBatchLimit));
         MapApiClient.ServerInfo info = client.serverInfo();
         if (info != null) {
             maxBatch = Math.min(maxBatch, Math.max(1, info.maxChunksPerUpload()));
@@ -490,6 +510,12 @@ public final class ChunkSyncManager {
         final List<UploadEntry> sentBatch = List.copyOf(batch);
 
         client.executor().execute(() -> {
+            if (!uploadAllowed(expectedSession, expectedGeneration)) {
+                // Uploads were paused or the world/config session changed after this batch was
+                // queued: never start the HTTP request, release the batch on the client thread.
+                minecraft.execute(() -> releaseSkippedUpload(sentBatch, expectedSession, expectedGeneration));
+                return;
+            }
             try {
                 MapApiClient.IngestResult result = api.ingest(requestWorld, requestDimension, chunks);
                 minecraft.execute(() -> {
@@ -526,6 +552,7 @@ public final class ChunkSyncManager {
                             RegionState state = regions.get(tc.region);
                             if (state != null) {
                                 state.chunks.put(entry.key(), new ServerChunk(result.serverTime(), entry.hash()));
+                                state.writeRevision++;
                             }
                         }
                         regionKeys.add(MapMath.regionKey(tc.region.rx(), tc.region.rz()));
@@ -535,6 +562,7 @@ public final class ChunkSyncManager {
                         invalidated.add(new int[]{(int) (regionKey >> 32), (int) regionKey});
                     }
                     client.tiles().invalidateRegions(requestWorld, requestDimension, invalidated);
+                    uploadBatchLimit = nextUploadBatchLimit(uploadBatchLimit, sentBatch.size(), 200);
                     uploadFailures = 0;
                     uploadBackoffUntil = 0L;
                     client.clearError();
@@ -554,6 +582,15 @@ public final class ChunkSyncManager {
 
     private void handleUploadFailure(List<UploadEntry> batch, String message, int status, long nowMillis) {
         uploadFailures++;
+        if (status == 413) {
+            if (batch.size() <= 1) {
+                uploadBatchLimit = 1;
+                message = "Map server rejected a single chunk as too large (HTTP 413).";
+            } else {
+                uploadBatchLimit = nextUploadBatchLimit(uploadBatchLimit, batch.size(), 413);
+                message = message + " Retrying with batches of at most " + uploadBatchLimit + " chunks.";
+            }
+        }
         long delay = backoffMillis(uploadFailures, status);
         uploadBackoffUntil = nowMillis + delay;
         for (UploadEntry entry : batch) {
@@ -568,6 +605,46 @@ public final class ChunkSyncManager {
             }
         }
         client.reportError(message);
+    }
+
+    private boolean uploadAllowed(long expectedSession, long expectedGeneration) {
+        return session == expectedSession
+                && client.generation() == expectedGeneration
+                && client.api() != null
+                && client.config().uploadEnabled;
+    }
+
+    private void releaseSkippedUpload(List<UploadEntry> batch, long expectedSession, long expectedGeneration) {
+        if (!isCurrent(expectedSession, expectedGeneration)) {
+            // The session reset already cleared these flags and the queue.
+            return;
+        }
+        uploadInFlight = false;
+        for (UploadEntry entry : batch) {
+            TrackedChunk tc = entry.chunk();
+            tc.uploading = false;
+            TrackedChunk current = tracked.get(entry.key());
+            if (current == tc && !tc.queued) {
+                tc.queued = true;
+                uploadQueue.add(entry.key());
+            }
+        }
+        nextUploadAt = System.currentTimeMillis() + UPLOAD_INTERVAL_MILLIS;
+    }
+
+    /**
+     * Batch size policy: halve the batch when the server rejects it as too large (413) and
+     * recover gradually after successful uploads. Exposed for unit testing.
+     */
+    static int nextUploadBatchLimit(int currentLimit, int failedBatchSize, int status) {
+        int current = Math.max(1, Math.min(MAX_UPLOAD_BATCH, currentLimit));
+        if (status == 413) {
+            if (failedBatchSize <= 1) {
+                return 1;
+            }
+            return Math.max(1, Math.min(current, failedBatchSize / 2));
+        }
+        return Math.min(MAX_UPLOAD_BATCH, current * 2);
     }
 
     private void resetCheckSchedules() {

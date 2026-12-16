@@ -21,10 +21,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPOutputStream;
 
@@ -132,6 +135,56 @@ class MapServerIntegrationTest {
 
     private String tilePath(String world, String dim, int rx, int rz) {
         return Protocol.PATH_TILE + "?world=" + enc(world) + "&dimension=" + enc(dim) + "&rx=" + rx + "&rz=" + rz;
+    }
+
+    private String uploadBodyMany(String world, String dimension, List<int[]> coords, List<byte[]> pixelsList) throws Exception {
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("protocol", Protocol.VERSION);
+        root.put("world", world);
+        root.put("dimension", dimension);
+        List<Map<String, Object>> chunks = new ArrayList<>();
+        for (int i = 0; i < coords.size(); i++) {
+            Map<String, Object> chunk = new LinkedHashMap<>();
+            chunk.put("x", coords.get(i)[0]);
+            chunk.put("z", coords.get(i)[1]);
+            chunk.put("pixels", Base64.getEncoder().encodeToString(pixelsList.get(i)));
+            chunks.add(chunk);
+        }
+        root.put("chunks", chunks);
+        return MAPPER.writeValueAsString(root);
+    }
+
+    /** Adds a gzip FEXTRA header field so the compressed body is large while the JSON is valid. */
+    private static byte[] gzipWithExtraPadding(byte[] input, int extraLength) throws IOException {
+        byte[] gzip = gzip(input);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] header = java.util.Arrays.copyOf(gzip, 10);
+        header[3] |= 0x04; // FEXTRA flag
+        out.write(header);
+        out.write(extraLength & 0xff);
+        out.write((extraLength >>> 8) & 0xff);
+        out.write(new byte[extraLength]);
+        out.write(gzip, 10, gzip.length - 10);
+        return out.toByteArray();
+    }
+
+    private Path regionFile(String world, String dimension, int rx, int rz) {
+        String worldDir = Base64.getUrlEncoder().withoutPadding().encodeToString(world.getBytes(StandardCharsets.UTF_8));
+        String dimDir = Base64.getUrlEncoder().withoutPadding().encodeToString(dimension.getBytes(StandardCharsets.UTF_8));
+        return tempDir.resolve("data").resolve("worlds").resolve(worldDir).resolve(dimDir)
+                .resolve("r." + rx + "." + rz + ".mpmap");
+    }
+
+    private HttpResponse<byte[]> postStreaming(String path, String token, String contentType, String contentEncoding,
+                                               byte[] body) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(base + path))
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer " + token)
+                .header("Content-Type", contentType)
+                .header("Content-Encoding", contentEncoding)
+                .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(body)))
+                .build();
+        return http.send(request, HttpResponse.BodyHandlers.ofByteArray());
     }
 
     @Test
@@ -292,6 +345,13 @@ class MapServerIntegrationTest {
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
         assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json", "br",
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/jsonp", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json-invalid; charset=utf-8", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        // Charset parameters are allowed after the exact media type.
+        assertEquals(400, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=utf-8", null,
+                "{not json".getBytes(StandardCharsets.UTF_8)).statusCode());
         assertEquals(400, post(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip",
                 "not-gzip".getBytes(StandardCharsets.UTF_8)).statusCode());
         assertEquals(400, upload("{not json", false).statusCode());
@@ -341,6 +401,158 @@ class MapServerIntegrationTest {
 
         // Invalid content-length handling is delegated to the HTTP client; a valid gzip body still works.
         assertEquals(200, upload(bigBody, true).statusCode());
+    }
+
+    @Test
+    void rawCompressedBodyIsBoundedWithoutContentLength() throws Exception {
+        byte[] pixels = solidPixels(0xffabcdef);
+        String smallBody = uploadBody("rawlimit", "d:dim", 0, 0, pixels);
+        byte[] compressed = gzip(smallBody.getBytes(StandardCharsets.UTF_8));
+        assertTrue(compressed.length < 4096);
+
+        // Valid gzip + valid JSON that decompresses to < 4096 bytes, but whose raw FEXTRA header
+        // pushes the compressed stream over the 4096-byte raw limit. Sent chunked (no Content-Length).
+        byte[] padded = gzipWithExtraPadding(smallBody.getBytes(StandardCharsets.UTF_8), 5000);
+        assertTrue(padded.length > 4096);
+        HttpResponse<byte[]> rawTooLarge = postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", padded);
+        assertEquals(413, rawTooLarge.statusCode());
+
+        // A normal small chunked gzip upload still succeeds.
+        HttpResponse<byte[]> accepted = postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", compressed);
+        assertEquals(200, accepted.statusCode());
+        assertEquals(1, json(accepted).get("accepted").asInt());
+    }
+
+    @Test
+    void invalidTokenFormatsAreRejected() throws Exception {
+        for (String token : new String[]{"has space", "a".repeat(257), "tab\ttoken", "tilde~ok"}) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(base + Protocol.PATH_INFO))
+                    .header("Authorization", "Bearer " + token).GET().build();
+            HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            if (token.equals("tilde~ok")) {
+                // Printable ASCII without whitespace is accepted (just not the configured password here).
+                assertEquals(401, response.statusCode());
+            } else {
+                assertEquals(401, response.statusCode(), "token format should be rejected: " + token.length());
+            }
+        }
+        // Even with the right character format, the wrong password is unauthorized.
+        HttpRequest request = HttpRequest.newBuilder(URI.create(base + Protocol.PATH_INFO))
+                .header("Authorization", "Bearer not-the-password").GET().build();
+        assertEquals(401, http.send(request, HttpResponse.BodyHandlers.ofByteArray()).statusCode());
+    }
+
+    @Test
+    void partialWriteFailureReturns500AndStillInvalidatesCommittedRegions() throws Exception {
+        String world = "partial.example.org";
+        String dim = "minecraft:overworld";
+        byte[] red = solidPixels(0xffff0000);
+        byte[] blue = solidPixels(0xff0000ff);
+
+        // Initial batch spans regions (0,0) and (1,0); warm the tile cache and stats.
+        HttpResponse<byte[]> initial = upload(uploadBodyMany(world, dim,
+                List.of(new int[]{0, 0}, new int[]{16, 0}), List.of(red, red)), false);
+        assertEquals(200, initial.statusCode());
+        HttpResponse<byte[]> cachedTile = get(tilePath(world, dim, 0, 0), true);
+        assertEquals(200, cachedTile.statusCode());
+        assertEquals(0xffff0000, ImageIO.read(new ByteArrayInputStream(cachedTile.body())).getRGB(0, 0));
+
+        // Make region (1,0) unwritable by replacing its file with a non-empty directory.
+        Path blocked = regionFile(world, dim, 1, 0);
+        Files.delete(blocked);
+        Files.createDirectory(blocked);
+        Files.writeString(blocked.resolve("blocker"), "x");
+
+        HttpResponse<byte[]> failed = upload(uploadBodyMany(world, dim,
+                List.of(new int[]{0, 0}, new int[]{16, 0}), List.of(blue, blue)), false);
+        assertEquals(500, failed.statusCode());
+        assertFalse(json(failed).get("ok").asBoolean());
+
+        // Region (0,0) was committed before region (1,0) failed: its tile and stats must be fresh.
+        HttpResponse<byte[]> updatedTile = get(tilePath(world, dim, 0, 0), true);
+        assertEquals(200, updatedTile.statusCode());
+        assertEquals(0xff0000ff, ImageIO.read(new ByteArrayInputStream(updatedTile.body())).getRGB(0, 0));
+        JsonNode statsAfterFailure = json(get(Protocol.PATH_META + "?world=" + enc(world), true)).get("dimensions").get(0);
+        assertEquals(1, statsAfterFailure.get("chunks").asInt());
+        assertEquals(1, statsAfterFailure.get("regions").asInt());
+
+        // Repair the blocked region, retry the same batch, and verify everything converges.
+        Files.delete(blocked.resolve("blocker"));
+        Files.delete(blocked);
+        HttpResponse<byte[]> retried = upload(uploadBodyMany(world, dim,
+                List.of(new int[]{0, 0}, new int[]{16, 0}), List.of(blue, blue)), false);
+        assertEquals(200, retried.statusCode());
+        JsonNode repaired = json(get(Protocol.PATH_META + "?world=" + enc(world), true)).get("dimensions").get(0);
+        assertEquals(2, repaired.get("chunks").asInt());
+        assertEquals(2, repaired.get("regions").asInt());
+        HttpResponse<byte[]> regionOne = get(tilePath(world, dim, 1, 0), true);
+        assertEquals(200, regionOne.statusCode());
+        assertEquals(0xff0000ff, ImageIO.read(new ByteArrayInputStream(regionOne.body())).getRGB(0, 0));
+    }
+
+    @Test
+    void overviewRendersExploredBoundsAndRevalidates() throws Exception {
+        String world = "overview.example.org";
+        String dim = "minecraft:overworld";
+        assertEquals(401, get(Protocol.PATH_OVERVIEW + "?world=" + enc(world) + "&dimension=" + enc(dim), false).statusCode());
+        assertEquals(404, get(Protocol.PATH_OVERVIEW + "?world=" + enc(world) + "&dimension=" + enc(dim), true).statusCode());
+        assertEquals(400, get(Protocol.PATH_OVERVIEW + "?world=bad%20world&dimension=" + enc(dim), true).statusCode());
+
+        byte[] red = solidPixels(0xffff0000);
+        byte[] green = solidPixels(0xff00ff00);
+        byte[] blue = solidPixels(0xff0000ff);
+        assertEquals(200, upload(uploadBodyMany(world, dim,
+                List.of(new int[]{0, 0}, new int[]{16, 0}), List.of(red, green)), false).statusCode());
+
+        String overviewPath = Protocol.PATH_OVERVIEW + "?world=" + enc(world) + "&dimension=" + enc(dim);
+        HttpResponse<byte[]> response = get(overviewPath, true);
+        assertEquals(200, response.statusCode());
+        assertEquals("image/png", response.headers().firstValue("Content-Type").orElse(""));
+        assertEquals("512", response.headers().firstValue("X-Map-Width").orElse(""));
+        String etag = response.headers().firstValue("ETag").orElse("");
+        BufferedImage overview = ImageIO.read(new ByteArrayInputStream(response.body()));
+        assertEquals(512, overview.getWidth());
+        // Explored chunk bounds are x=0..16 inclusive (272 blocks) and z=0 (16 blocks): 512x30 px.
+        int expectedHeight = (int) Math.round(16.0 * 512 / 272);
+        assertEquals(Integer.toString(expectedHeight), response.headers().firstValue("X-Map-Height").orElse(""));
+        assertEquals(expectedHeight, overview.getHeight());
+        assertEquals(0xffff0000, overview.getRGB(5, 5));
+        assertEquals(0xff00ff00, overview.getRGB(500, 5));
+        assertEquals(0xff00ff00, overview.getRGB(500, expectedHeight - 1));
+
+        HttpRequest conditional = HttpRequest.newBuilder(URI.create(base + overviewPath))
+                .header("Authorization", "Bearer " + PASSWORD)
+                .header("If-None-Match", etag)
+                .GET().build();
+        HttpResponse<byte[]> notModified = http.send(conditional, HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(304, notModified.statusCode());
+        assertEquals(etag, notModified.headers().firstValue("ETag").orElse(""));
+
+        // Uploading a new colour invalidates the overview and changes the ETag.
+        assertEquals(200, upload(uploadBody(world, dim, 16, 0, blue), false).statusCode());
+        HttpResponse<byte[]> changed = get(overviewPath, true);
+        assertEquals(200, changed.statusCode());
+        assertNotEquals(etag, changed.headers().firstValue("ETag").orElse(""));
+        BufferedImage changedImage = ImageIO.read(new ByteArrayInputStream(changed.body()));
+        assertEquals(0xff0000ff, changedImage.getRGB(500, 10));
+    }
+
+    @Test
+    void clearedChunkIsStoredButTileReportsNoVisibleChunks() throws Exception {
+        String world = "cleared.example.org";
+        String dim = "minecraft:overworld";
+        byte[] transparent = new byte[Protocol.CHUNK_PIXEL_BYTES];
+        assertEquals(200, upload(uploadBody(world, dim, 0, 0, transparent), false).statusCode());
+        HttpResponse<byte[]> tile = get(tilePath(world, dim, 0, 0), true);
+        assertEquals(200, tile.statusCode());
+        assertEquals("0", tile.headers().firstValue("X-Map-Chunks").orElse(""));
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(tile.body()));
+        assertEquals(0, image.getRGB(0, 0) >>> 24);
+        JsonNode meta = json(get(Protocol.PATH_META + "?world=" + enc(world), true));
+        assertEquals(1, meta.get("dimensions").get(0).get("chunks").asInt());
+        // Freshness metadata still lists the chunk so clients do not loop re-uploading it.
+        JsonNode fresh = json(get(Protocol.PATH_FRESHNESS + "?world=" + enc(world) + "&dimension=" + enc(dim) + "&regions=0,0", true));
+        assertEquals(1, fresh.get("regions").get(0).get("chunks").size());
     }
 
     @Test

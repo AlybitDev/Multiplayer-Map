@@ -33,6 +33,38 @@ class CommonTest {
         assertTrue(MapMath.isValidRegion(Protocol.MIN_REGION_COORD, Protocol.MAX_REGION_COORD));
         assertFalse(MapMath.isValidRegion(Protocol.MIN_REGION_COORD - 1, 0));
         assertFalse(MapMath.isValidRegion(0, Protocol.MAX_REGION_COORD + 1));
+        // Region bounds are asymmetric: -117188 is valid, +117188 is not.
+        assertEquals(-117_188, Protocol.MIN_REGION_COORD);
+        assertEquals(117_187, Protocol.MAX_REGION_COORD);
+        assertTrue(MapMath.isValidRegion(-117_188, 117_187));
+        assertFalse(MapMath.isValidRegion(117_188, 0));
+        assertFalse(MapMath.isValidRegion(0, -117_189));
+    }
+
+    @Test
+    void passwordFormatBoundariesAreEnforced() {
+        assertTrue(AuthToken.isValidPassword("!"));
+        assertTrue(AuthToken.isValidPassword("~"));
+        assertTrue(AuthToken.isValidPassword("!".repeat(AuthToken.MAX_PASSWORD_LENGTH)));
+        assertFalse(AuthToken.isValidPassword("!".repeat(AuthToken.MAX_PASSWORD_LENGTH + 1)));
+        assertFalse(AuthToken.isValidPassword(""));
+        assertFalse(AuthToken.isValidPassword(null));
+        assertFalse(AuthToken.isValidPassword("has space"));
+        assertFalse(AuthToken.isValidPassword("tab\tinside"));
+        assertFalse(AuthToken.isValidPassword("line\nbreak"));
+        assertFalse(AuthToken.isValidPassword("delete\u007f"));
+        assertFalse(AuthToken.isValidPassword("null\u0000char"));
+        assertFalse(AuthToken.isValidPassword("unit\u001fseparator"));
+        assertFalse(AuthToken.isValidPassword("pässwörd"));
+    }
+
+    @Test
+    void dimensionLengthBoundaryIsEnforced() {
+        String maxDimension = "a:" + "b".repeat(126);
+        assertEquals(128, maxDimension.length());
+        assertTrue(Validation.isValidDimensionId(maxDimension));
+        assertFalse(Validation.isValidDimensionId(maxDimension + "b"));
+        assertFalse(Validation.isValidDimensionId("a:" + "b".repeat(128)));
     }
 
     @Test

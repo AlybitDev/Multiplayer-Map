@@ -6,9 +6,15 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
+import java.util.Locale;
+
 /**
- * Drag-and-drop editor for the minimap's HUD position. The chosen top-left corner is saved
- * as normalised anchors so it stays in the same relative spot when the window resizes.
+ * Drag-and-drop editor for the minimap's HUD position.
+ *
+ * <p>The editor draws a scaled-down replica of the whole HUD screen. Anchors are computed with
+ * exactly the same geometry as {@link MinimapHud}, so a dragged position renders in the
+ * corresponding spot on the real HUD after Save and adapts consistently when the window or GUI
+ * scale changes. Only the anchor values are stored; the configured minimap size is unchanged.</p>
  */
 public final class MinimapLayoutScreen extends Screen {
     private static final int MARGIN = 4;
@@ -19,10 +25,10 @@ public final class MinimapLayoutScreen extends Screen {
     private final Screen parent;
     private double anchorX;
     private double anchorY;
-    private int previewSize;
     private boolean dragging;
-    private double dragOffsetX;
-    private double dragOffsetY;
+    private double dragOffsetPreviewX;
+    private double dragOffsetPreviewY;
+    private String saveError = "";
 
     public MinimapLayoutScreen(MapClient mapClient, Screen parent) {
         super(Component.literal("Move Minimap"));
@@ -35,26 +41,20 @@ public final class MinimapLayoutScreen extends Screen {
 
     @Override
     protected void init() {
-        int maxHeight = Math.max(48, height - TOP_STRIP - BOTTOM_STRIP - 2 * MARGIN);
-        int maxWidth = Math.max(48, width - 2 * MARGIN);
-        previewSize = Math.max(48, Math.min(mapClient.config().minimapSize, Math.min(maxWidth, maxHeight)));
-
         int buttonWidth = Math.min(110, Math.max(60, (width - 24) / 3));
         int gap = 6;
         int totalWidth = buttonWidth * 3 + gap * 2;
         int startX = Math.max(4, (width - totalWidth) / 2);
         int y = height - 27;
 
-        addRenderableWidget(Button.builder(Component.literal("Save"), button -> {
-                    mapClient.updateMinimapLayout(anchorX, anchorY);
-                    closeToParent();
-                })
+        addRenderableWidget(Button.builder(Component.literal("Save"), button -> save())
                 .bounds(startX, y, buttonWidth, 20)
                 .tooltip(Component.literal("Save this position and return to the map"))
                 .build());
         addRenderableWidget(Button.builder(Component.literal("Reset"), button -> {
                     anchorX = 1.0;
                     anchorY = 0.0;
+                    saveError = "";
                 })
                 .bounds(startX + buttonWidth + gap, y, buttonWidth, 20)
                 .tooltip(Component.literal("Reset to the top-right corner (not saved until you click Save)"))
@@ -64,26 +64,14 @@ public final class MinimapLayoutScreen extends Screen {
                 .build());
     }
 
-    private int availableX() {
-        return Math.max(0, width - previewSize - 2 * MARGIN);
-    }
-
-    private int availableY() {
-        return Math.max(0, height - TOP_STRIP - BOTTOM_STRIP - previewSize - 2 * MARGIN);
-    }
-
-    private int previewX() {
-        return MARGIN + (int) Math.round(anchorX * availableX());
-    }
-
-    private int previewY() {
-        return TOP_STRIP + MARGIN + (int) Math.round(anchorY * availableY());
-    }
-
-    private boolean isOverPreview(double mouseX, double mouseY) {
-        int x = previewX();
-        int y = previewY();
-        return mouseX >= x && mouseX < x + previewSize && mouseY >= y && mouseY < y + previewSize;
+    private void save() {
+        try {
+            mapClient.updateMinimapLayout(anchorX, anchorY);
+        } catch (RuntimeException e) {
+            saveError = e.getMessage() == null ? "Could not save minimap position." : e.getMessage();
+            return;
+        }
+        closeToParent();
     }
 
     private void closeToParent() {
@@ -96,15 +84,68 @@ public final class MinimapLayoutScreen extends Screen {
         closeToParent();
     }
 
+    // ------------------------------------------------------------------ HUD-equivalent geometry
+
+    /** Same clamped pixel size the HUD uses for the configured minimap size. */
+    private int hudMinimapSize() {
+        int configured = mapClient.config().minimapSize;
+        return Math.max(32, Math.min(configured, Math.min(width, height) - 2 * MARGIN));
+    }
+
+    private int hudUsableX() {
+        return Math.max(0, width - hudMinimapSize() - 2 * MARGIN);
+    }
+
+    private int hudUsableY() {
+        return Math.max(0, height - hudMinimapSize() - 2 * MARGIN);
+    }
+
+    /** Scale factor of the whole-screen HUD replica fitted between the header/footer strips. */
+    private double frameScale() {
+        double availableWidth = Math.max(1, width - 2 * MARGIN);
+        double availableHeight = Math.max(1, height - TOP_STRIP - BOTTOM_STRIP - 2 * MARGIN);
+        return Math.max(0.001, Math.min(availableWidth / Math.max(1, width), availableHeight / Math.max(1, height)));
+    }
+
+    private double frameX() {
+        double scale = frameScale();
+        return (width - width * scale) / 2.0;
+    }
+
+    private double frameY() {
+        double scale = frameScale();
+        double availableHeight = Math.max(1, height - TOP_STRIP - BOTTOM_STRIP - 2 * MARGIN);
+        return TOP_STRIP + MARGIN + (availableHeight - height * scale) / 2.0;
+    }
+
+    /** Top-left preview position in editor GUI coordinates, mirroring MinimapHud's placement. */
+    private int[] previewRect() {
+        double scale = frameScale();
+        int hudSize = hudMinimapSize();
+        int previewSize = Math.max(8, (int) Math.round(hudSize * scale));
+        double hudX = MARGIN + anchorX * hudUsableX();
+        double hudY = MARGIN + anchorY * hudUsableY();
+        int x = (int) Math.round(frameX() + hudX * scale);
+        int y = (int) Math.round(frameY() + hudY * scale);
+        return new int[]{x, y, previewSize};
+    }
+
+    private boolean isOverPreview(double mouseX, double mouseY) {
+        int[] preview = previewRect();
+        return mouseX >= preview[0] && mouseX < preview[0] + preview[2]
+                && mouseY >= preview[1] && mouseY < preview[1] + preview[2];
+    }
+
     @Override
     public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
         if (super.mouseClicked(event, doubleClick)) {
             return true;
         }
         if (event.isLeftMouse() && isOverPreview(event.x(), event.y())) {
+            int[] preview = previewRect();
             dragging = true;
-            dragOffsetX = event.x() - previewX();
-            dragOffsetY = event.y() - previewY();
+            dragOffsetPreviewX = event.x() - preview[0];
+            dragOffsetPreviewY = event.y() - preview[1];
             return true;
         }
         return false;
@@ -113,16 +154,20 @@ public final class MinimapLayoutScreen extends Screen {
     @Override
     public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent event, double dragX, double dragY) {
         if (dragging && event.isLeftMouse()) {
-            int availX = availableX();
-            int availY = availableY();
-            double rawX = event.x() - dragOffsetX;
-            double rawY = event.y() - dragOffsetY;
-            int minX = MARGIN;
-            int minY = TOP_STRIP + MARGIN;
-            int clampedX = (int) Math.round(Math.max(minX, Math.min(minX + availX, rawX)));
-            int clampedY = (int) Math.round(Math.max(minY, Math.min(minY + availY, rawY)));
-            anchorX = availX > 0 ? (double) (clampedX - minX) / availX : 0.0;
-            anchorY = availY > 0 ? (double) (clampedY - minY) / availY : 0.0;
+            double scale = frameScale();
+            // Convert the pointer into HUD coordinates, subtract the grab offset (also unscaled),
+            // then clamp exactly like the HUD would clamp the minimap position.
+            double pointerHudX = (event.x() - frameX()) / scale;
+            double pointerHudY = (event.y() - frameY()) / scale;
+            double targetHudX = pointerHudX - dragOffsetPreviewX / scale;
+            double targetHudY = pointerHudY - dragOffsetPreviewY / scale;
+            int usableX = hudUsableX();
+            int usableY = hudUsableY();
+            int clampedHudX = (int) Math.round(Math.max(MARGIN, Math.min(MARGIN + usableX, targetHudX)));
+            int clampedHudY = (int) Math.round(Math.max(MARGIN, Math.min(MARGIN + usableY, targetHudY)));
+            anchorX = usableX > 0 ? (double) (clampedHudX - MARGIN) / usableX : 0.0;
+            anchorY = usableY > 0 ? (double) (clampedHudY - MARGIN) / usableY : 0.0;
+            saveError = "";
             return true;
         }
         return super.mouseDragged(event, dragX, dragY);
@@ -142,23 +187,41 @@ public final class MinimapLayoutScreen extends Screen {
         Font font = minecraft.font;
         graphics.fill(0, 0, width, height, 0x99000000);
 
-        // Bars and frame.
         graphics.fill(0, 0, width, TOP_STRIP, 0xE6121820);
         graphics.fill(0, TOP_STRIP - 1, width, TOP_STRIP, 0x33FFFFFF);
         graphics.fill(0, height - BOTTOM_STRIP, width, height, 0xE6121820);
         graphics.fill(0, height - BOTTOM_STRIP, width, height - BOTTOM_STRIP + 1, 0x33FFFFFF);
-        graphics.outline(2, TOP_STRIP + 2, width - 4, height - TOP_STRIP - BOTTOM_STRIP - 4, 0x44FFFFFF);
+
+        // Whole-HUD replica frame.
+        double scale = frameScale();
+        int frameLeft = (int) Math.round(frameX());
+        int frameTop = (int) Math.round(frameY());
+        int frameWidth = Math.max(1, (int) Math.round(width * scale));
+        int frameHeight = Math.max(1, (int) Math.round(height * scale));
+        graphics.fill(frameLeft, frameTop, frameLeft + frameWidth, frameTop + frameHeight, 0x55000000);
+        graphics.outline(frameLeft, frameTop, frameWidth, frameHeight, 0x66FFFFFF);
 
         graphics.centeredText(font, Component.literal("Drag the minimap to reposition it on your HUD"),
                 width / 2, 5, 0xFFFFFFFF);
-        graphics.centeredText(font, Component.literal("The position adapts when the window or GUI scale changes"),
-                width / 2, 17, 0xFFAAB4BE);
+        if (saveError.isEmpty()) {
+            String position = String.format(Locale.ROOT,
+                    "Position: %.0f%%, %.0f%%  ·  preview of the full HUD screen", anchorX * 100.0, anchorY * 100.0);
+            graphics.centeredText(font, MapRenderUtil.fitText(font, position, width - 12),
+                    width / 2, 17, 0xFFAAB4BE);
+        } else {
+            graphics.centeredText(font, MapRenderUtil.fitText(font, "Save failed: " + saveError, width - 12),
+                    width / 2, 17, 0xFFFF9C9C);
+        }
 
-        int px = previewX();
-        int py = previewY();
+        int[] preview = previewRect();
+        int px = preview[0];
+        int py = preview[1];
+        int previewSize = preview[2];
         if (minecraft.player != null) {
+            // Scale the pixels-per-block factor by the same frame scale so the preview shows the
+            // same terrain coverage as the HUD minimap at this size.
             MinimapRenderer.render(graphics, mapClient, minecraft.player, px, py, previewSize,
-                    mapClient.config().minimapZoom, true);
+                    mapClient.config().minimapZoom * scale, false);
         }
         if (dragging) {
             graphics.outline(px - 3, py - 3, previewSize + 6, previewSize + 6, 0xFFFFD866);
@@ -166,12 +229,6 @@ public final class MinimapLayoutScreen extends Screen {
         } else {
             graphics.outline(px - 2, py - 2, previewSize + 4, previewSize + 4, 0x66FFFFFF);
         }
-        String hint = String.format(java.util.Locale.ROOT, "Position: %.0f%%, %.0f%%",
-                anchorX * 100.0, anchorY * 100.0);
-        int hintWidth = font.width(hint);
-        graphics.fill((width - hintWidth) / 2 - 4, height - BOTTOM_STRIP - 14,
-                (width + hintWidth) / 2 + 4, height - BOTTOM_STRIP - 2, 0xB80B1016);
-        graphics.text(font, hint, (width - hintWidth) / 2, height - BOTTOM_STRIP - 11, 0xFFC8D2DC, false);
 
         super.extractRenderState(graphics);
     }

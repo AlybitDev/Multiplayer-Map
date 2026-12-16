@@ -121,11 +121,11 @@ public record ServerConfig(
 
         String host = hostOverride != null ? hostOverride : raw.host;
         int port = portOverride != null ? portOverride : raw.port;
-        Path dataDir = dataDirOverride != null ? dataDirOverride : Path.of(raw.dataDir);
-        String dataDirText = raw.dataDir;
+        String dataDirText = dataDirOverride != null ? dataDirOverride.toString() : raw.dataDir;
         if (dataDirText == null || dataDirText.isBlank()) {
             throw new ConfigException("dataDir must not be blank");
         }
+        Path dataDir = Path.of(dataDirText);
 
         boolean plainPasswordPresent = raw.password != null;
         boolean hashPasswordPresent = raw.passwordSha256 != null;

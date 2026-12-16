@@ -13,6 +13,7 @@ import dev.alybit.multiplayermap.common.Protocol;
 import dev.alybit.multiplayermap.common.Validation;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -42,6 +43,7 @@ final class MapHttpHandler implements HttpHandler {
     private final ServerConfig config;
     private final RegionStore store;
     private final TileService tiles;
+    private final OverviewService overviews;
     private final AuthService auth;
     private final RateLimiter rateLimiter;
     private final Clock clock;
@@ -49,11 +51,12 @@ final class MapHttpHandler implements HttpHandler {
     private final byte[] viewerHtml;
     private final String version;
 
-    MapHttpHandler(ServerConfig config, RegionStore store, TileService tiles, AuthService auth,
-                   RateLimiter rateLimiter, Clock clock, String version) {
+    MapHttpHandler(ServerConfig config, RegionStore store, TileService tiles, OverviewService overviews,
+                   AuthService auth, RateLimiter rateLimiter, Clock clock, String version) {
         this.config = config;
         this.store = store;
         this.tiles = tiles;
+        this.overviews = overviews;
         this.auth = auth;
         this.rateLimiter = rateLimiter;
         this.clock = clock;
@@ -135,6 +138,10 @@ final class MapHttpHandler implements HttpHandler {
                 requireApiAccess(exchange, "GET");
                 handleWorlds(exchange);
             }
+            case Protocol.PATH_OVERVIEW -> {
+                requireApiAccess(exchange, "GET");
+                handleOverview(exchange);
+            }
             default -> throw new HttpException(404, "Not found", Map.of());
         }
     }
@@ -188,7 +195,8 @@ final class MapHttpHandler implements HttpHandler {
 
     private void handleIngest(HttpExchange exchange) throws IOException {
         String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
-        if (contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).startsWith("application/json")) {
+        String mediaType = contentType == null ? "" : contentType.split(";", 2)[0].trim();
+        if (!mediaType.equalsIgnoreCase("application/json")) {
             throw new HttpException(415, "Content-Type must be application/json", Map.of());
         }
         byte[] body = readBoundedBody(exchange);
@@ -251,8 +259,17 @@ final class MapHttpHandler implements HttpHandler {
         }
 
         long now = clock.millis();
-        Set<RegionStore.RegionKey> changed = store.applyUpdates(world, dimension, updates, now);
+        Set<RegionStore.RegionKey> changed;
+        try {
+            changed = store.applyUpdates(world, dimension, updates, now);
+        } catch (RegionStore.PartialWriteException e) {
+            // Earlier regions in this batch may already be committed; still invalidate their tiles.
+            tiles.invalidate(world, dimension, e.writtenRegions());
+            overviews.invalidate(world, dimension);
+            throw e;
+        }
         tiles.invalidate(world, dimension, changed);
+        overviews.invalidate(world, dimension);
 
         ObjectNode response = mapper.createObjectNode();
         response.put("ok", true);
@@ -347,6 +364,33 @@ final class MapHttpHandler implements HttpHandler {
                 "X-Map-Chunks", Integer.toString(tile.chunkCount())));
     }
 
+    private void handleOverview(HttpExchange exchange) throws IOException {
+        Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
+        String world = requireQuery(query, "world");
+        if (!Validation.isValidWorldId(world)) {
+            throw new HttpException(400, "Invalid world id", Map.of());
+        }
+        String dimension = requireQuery(query, "dimension");
+        if (!Validation.isValidDimensionId(dimension)) {
+            throw new HttpException(400, "Invalid dimension id", Map.of());
+        }
+        OverviewService.Overview overview = overviews.getOverview(world, dimension);
+        if (overview == null) {
+            throw new HttpException(404, "No map data for this world and dimension", Map.of());
+        }
+        if (TileService.etagMatches(exchange.getRequestHeaders().getFirst("If-None-Match"), overview.etag())) {
+            exchange.getResponseHeaders().set("ETag", overview.etag());
+            exchange.getResponseHeaders().set("Cache-Control", "no-cache");
+            exchange.sendResponseHeaders(304, -1);
+            return;
+        }
+        sendBytes(exchange, 200, "image/png", overview.png(), Map.of(
+                "ETag", overview.etag(),
+                "Cache-Control", "no-cache",
+                "X-Map-Width", Integer.toString(overview.width()),
+                "X-Map-Height", Integer.toString(overview.height())));
+    }
+
     private void handleWorlds(HttpExchange exchange) throws IOException {
         ObjectNode response = mapper.createObjectNode();
         response.put("ok", true);
@@ -422,10 +466,14 @@ final class MapHttpHandler implements HttpHandler {
             throw new HttpException(415, "Unsupported Content-Encoding", Map.of());
         }
 
-        InputStream raw = exchange.getRequestBody();
+        // Count raw bytes too: compressed bodies without a Content-Length (chunked uploads) must
+        // not be able to stream unlimited gzip headers or empty members into a worker thread.
+        InputStream raw = new LimitedRawBodyStream(exchange.getRequestBody(), limit);
         InputStream input;
         try {
             input = gzip ? new GZIPInputStream(raw) : raw;
+        } catch (RawBodyLimitExceededException e) {
+            throw new HttpException(413, "Request body too large", Map.of());
         } catch (java.util.zip.ZipException | java.io.EOFException e) {
             throw new HttpException(400, "Invalid gzip body", Map.of());
         }
@@ -442,8 +490,53 @@ final class MapHttpHandler implements HttpHandler {
                 out.write(buffer, 0, read);
             }
             return out.toByteArray();
+        } catch (RawBodyLimitExceededException e) {
+            throw new HttpException(413, "Request body too large", Map.of());
         } catch (java.util.zip.ZipException | java.io.EOFException e) {
             throw new HttpException(400, "Invalid gzip body", Map.of());
+        }
+    }
+
+    /** Signals that the raw (possibly compressed) request stream exceeded the configured limit. */
+    private static final class RawBodyLimitExceededException extends RuntimeException {
+        RawBodyLimitExceededException() {
+            super(null, null, false, false);
+        }
+    }
+
+    /** Bounds bytes read from the network before they reach a gzip decoder or JSON parser. */
+    private static final class LimitedRawBodyStream extends FilterInputStream {
+        private final int limit;
+        private int count;
+
+        LimitedRawBodyStream(InputStream in, int limit) {
+            super(in);
+            this.limit = limit;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = super.read();
+            if (value >= 0) {
+                add(1);
+            }
+            return value;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int read = super.read(buffer, offset, length);
+            if (read > 0) {
+                add(read);
+            }
+            return read;
+        }
+
+        private void add(int amount) {
+            count += amount;
+            if (count > limit) {
+                throw new RawBodyLimitExceededException();
+            }
         }
     }
 

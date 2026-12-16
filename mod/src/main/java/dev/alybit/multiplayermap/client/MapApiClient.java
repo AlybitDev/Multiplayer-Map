@@ -26,6 +26,10 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -36,10 +40,20 @@ public final class MapApiClient {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
     private static final int MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024;
+    /**
+     * Closes a response stream when its end-to-end deadline expires. Request timeouts stop
+     * applying once headers arrive, so a stalled body otherwise pins a worker thread forever.
+     */
+    private static final ScheduledExecutorService BODY_WATCHDOG = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "multiplayermap-http-watchdog");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final HttpClient http;
     private final URI baseUri;
     private final String password;
+    private final Duration requestTimeout;
     private final Gson gson = new Gson();
 
     public record ServerInfo(int protocol, long staleAfterSeconds, int tileSize, int chunkPixelsPerSide,
@@ -84,6 +98,14 @@ public final class MapApiClient {
     }
 
     public MapApiClient(MapConfig config) {
+        this(config, REQUEST_TIMEOUT);
+    }
+
+    /** Package-private constructor allowing tests to use a short end-to-end timeout. */
+    MapApiClient(MapConfig config, Duration requestTimeout) {
+        if (requestTimeout == null || requestTimeout.isNegative() || requestTimeout.isZero()) {
+            throw new IllegalArgumentException("requestTimeout must be positive");
+        }
         String normalized = config.normalizedServerUrl();
         if (normalized.isEmpty()) {
             throw new IllegalArgumentException("Map server URL is not set.");
@@ -116,8 +138,10 @@ public final class MapApiClient {
         }
         this.baseUri = uri;
         this.password = config.password;
+        this.requestTimeout = requestTimeout;
+        Duration connectTimeout = requestTimeout.compareTo(CONNECT_TIMEOUT) < 0 ? requestTimeout : CONNECT_TIMEOUT;
         this.http = HttpClient.newBuilder()
-                .connectTimeout(CONNECT_TIMEOUT)
+                .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
     }
@@ -268,8 +292,9 @@ public final class MapApiClient {
         } catch (IllegalArgumentException e) {
             throw new ApiException("Invalid map server URL.", 0);
         }
+        long deadlineNanos = System.nanoTime() + requestTimeout.toNanos();
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(requestTimeout)
                 .header("Authorization", "Bearer " + password)
                 .header("User-Agent", Protocol.USER_AGENT);
         if (ifNoneMatch != null && !ifNoneMatch.isBlank()) {
@@ -297,20 +322,62 @@ public final class MapApiClient {
             throw new ApiException("Interrupted while contacting map server.", 0);
         }
 
-        byte[] responseBody;
-        try (InputStream in = response.body()) {
-            responseBody = readBounded(in, maxResponseBytes);
-        } catch (IOException e) {
-            throw new ApiException("Connection to map server failed while reading response.", 0);
-        }
-
         int status = response.statusCode();
-        if (status >= 400) {
-            throw new ApiException(describeError(status, responseBody), status);
-        }
-        if (status >= 300 && status != 304) {
+        InputStream rawBody = response.body();
+        if (status >= 300 && status != 304 && status < 400) {
+            closeQuietly(rawBody);
             throw new ApiException("Map server returned an unexpected redirect (HTTP " + status
                     + "). Check the server URL.", status);
+        }
+
+        byte[] responseBody = null;
+        boolean bodyFailed = false;
+        boolean bodyTooLarge = false;
+        boolean bodyTimedOut = false;
+        ScheduledFuture<?> watchdog = null;
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0) {
+            bodyFailed = true;
+            bodyTimedOut = true;
+            closeQuietly(rawBody);
+        } else {
+            final InputStream watched = rawBody;
+            watchdog = BODY_WATCHDOG.schedule(() -> closeQuietly(watched), remainingNanos, TimeUnit.NANOSECONDS);
+        }
+        if (!bodyFailed) {
+            try (InputStream in = rawBody) {
+                responseBody = readBounded(in, maxResponseBytes, deadlineNanos);
+            } catch (ApiException e) {
+                // Body exceeded maxResponseBytes.
+                bodyFailed = true;
+                bodyTooLarge = true;
+            } catch (BodyDeadlineExceededException e) {
+                bodyFailed = true;
+                bodyTimedOut = true;
+            } catch (IOException e) {
+                bodyFailed = true;
+                bodyTimedOut = System.nanoTime() >= deadlineNanos;
+            } finally {
+                if (watchdog != null) {
+                    watchdog.cancel(false);
+                }
+            }
+        }
+        if (bodyFailed) {
+            if (status >= 400) {
+                // Preserve the HTTP error (for example 429) even when its optional body cannot be read.
+                throw new ApiException(describeError(status, null), status);
+            }
+            if (bodyTooLarge) {
+                throw new ApiException("Map server response is too large.", 0);
+            }
+            throw new ApiException(bodyTimedOut
+                    ? "Map server response timed out."
+                    : "Connection to map server failed while reading response.", 0);
+        }
+
+        if (status >= 400) {
+            throw new ApiException(describeError(status, responseBody), status);
         }
         return new HttpResult(
                 status,
@@ -319,12 +386,26 @@ public final class MapApiClient {
                 response.headers().firstValue("Content-Type").orElse(null));
     }
 
-    private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {
+    private static void closeQuietly(InputStream stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // Best-effort cancellation of a stalled read.
+        }
+    }
+
+    private static byte[] readBounded(InputStream in, int maxBytes, long deadlineNanos) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
         byte[] buffer = new byte[8192];
         int total = 0;
         int read;
         while ((read = in.read(buffer)) != -1) {
+            if (System.nanoTime() - deadlineNanos >= 0) {
+                throw new BodyDeadlineExceededException();
+            }
             total += read;
             if (total > maxBytes) {
                 throw new ApiException("Map server response is too large.", 0);
@@ -332,6 +413,12 @@ public final class MapApiClient {
             out.write(buffer, 0, read);
         }
         return out.toByteArray();
+    }
+
+    private static final class BodyDeadlineExceededException extends IOException {
+        BodyDeadlineExceededException() {
+            super("Map server response timed out");
+        }
     }
 
     private static String describeError(int status, byte[] body) {

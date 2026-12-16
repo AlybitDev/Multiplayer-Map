@@ -12,10 +12,16 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
@@ -28,7 +34,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MapApiClientTest {
     private HttpServer stub;
+    private HttpServer redirectTarget;
     private String base;
+    private String redirectTargetUrl;
+    private final AtomicInteger redirectTargetHits = new AtomicInteger();
+    private CountDownLatch stalledBodyRelease = new CountDownLatch(1);
     private final AtomicReference<String> lastAuth = new AtomicReference<>();
     private final AtomicReference<String> lastIngestBody = new AtomicReference<>();
     private final AtomicReference<String> lastIngestEncoding = new AtomicReference<>();
@@ -37,6 +47,14 @@ class MapApiClientTest {
 
     @BeforeEach
     void startStub() throws IOException {
+        redirectTarget = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        redirectTarget.createContext("/", exchange -> {
+            redirectTargetHits.incrementAndGet();
+            respond(exchange, 200, "application/json", "{\"ok\":true}");
+        });
+        redirectTarget.start();
+        redirectTargetUrl = "http://127.0.0.1:" + redirectTarget.getAddress().getPort() + "/steal";
+
         stub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         stub.createContext("/", this::handle);
         stub.start();
@@ -45,7 +63,9 @@ class MapApiClientTest {
 
     @AfterEach
     void stopStub() {
+        stalledBodyRelease.countDown();
         stub.stop(0);
+        redirectTarget.stop(0);
     }
 
     private MapConfig config(String url) {
@@ -71,6 +91,18 @@ class MapApiClientTest {
         } else if (path.startsWith("/badjson/")) {
             mode = "badjson";
             path = path.substring("/badjson".length());
+        } else if (path.startsWith("/big-exact/")) {
+            mode = "big-exact";
+            path = path.substring("/big-exact".length());
+        } else if (path.startsWith("/big-over/")) {
+            mode = "big-over";
+            path = path.substring("/big-over".length());
+        } else if (path.startsWith("/slowbody/")) {
+            mode = "slowbody";
+            path = path.substring("/slowbody".length());
+        } else if (path.startsWith("/err429stall/")) {
+            mode = "err429stall";
+            path = path.substring("/err429stall".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -78,13 +110,58 @@ class MapApiClientTest {
                 return;
             }
             case "redirect" -> {
-                exchange.getResponseHeaders().set("Location", "https://evil.example/steal");
+                // A real second loopback server: the client must refuse the redirect and never hit it.
+                exchange.getResponseHeaders().set("Location", redirectTargetUrl);
                 exchange.sendResponseHeaders(302, -1);
                 exchange.close();
                 return;
             }
             case "badjson" -> {
                 respond(exchange, 200, "application/json", "{not valid json");
+                return;
+            }
+            case "big-exact", "big-over" -> {
+                if (!path.equals("/api/v1/tile")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                int size = mode.equals("big-exact") ? Protocol.MAX_TILE_BYTES : Protocol.MAX_TILE_BYTES + 1;
+                exchange.getResponseHeaders().set("Content-Type", "image/png");
+                exchange.getResponseHeaders().set("ETag", "\"big\"");
+                // 0 = chunked response: deliberately no Content-Length so the streaming guard is tested.
+                exchange.sendResponseHeaders(200, 0);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    byte[] chunk = new byte[8192];
+                    int remaining = size;
+                    while (remaining > 0) {
+                        int count = Math.min(remaining, chunk.length);
+                        out.write(chunk, 0, count);
+                        remaining -= count;
+                    }
+                }
+                exchange.close();
+                return;
+            }
+            case "slowbody", "err429stall" -> {
+                int status = mode.equals("err429stall") ? 429 : 200;
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.getResponseHeaders().set("Retry-After", "60");
+                exchange.sendResponseHeaders(status, 100);
+                OutputStream out = exchange.getResponseBody();
+                out.write('{');
+                out.flush();
+                try {
+                    stalledBodyRelease.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    out.flush();
+                    out.close();
+                } catch (IOException ignored) {
+                    // Client closed the stalled stream, as intended.
+                }
+                exchange.close();
                 return;
             }
             default -> {
@@ -243,6 +320,7 @@ class MapApiClientTest {
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
         assertEquals(302, error.statusCode());
         assertTrue(error.getMessage().contains("redirect"));
+        assertEquals(0, redirectTargetHits.get(), "the redirect target must never receive a request");
     }
 
     @Test
@@ -253,12 +331,50 @@ class MapApiClientTest {
     }
 
     @Test
-    void unreachableServerGivesFriendlyError() {
-        MapConfig config = config("http://127.0.0.1:1");
+    void unreachableServerGivesFriendlyError() throws Exception {
+        // Reserve an ephemeral loopback port and close it so the connection is refused deterministically.
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            closedPort = socket.getLocalPort();
+        }
+        MapConfig config = config("http://127.0.0.1:" + closedPort);
         MapApiClient client = new MapApiClient(config);
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
         assertEquals(0, error.statusCode());
         assertTrue(error.getMessage().startsWith("Can't reach map server"));
+    }
+
+    @Test
+    void responseSizeLimitAcceptsExactBoundaryAndRejectsOneByteOver() {
+        MapApiClient exact = new MapApiClient(config(base + "/big-exact"));
+        MapApiClient.TileResult accepted = exact.fetchTile("w", "d:dim", 0, 0, null);
+        assertEquals(Protocol.MAX_TILE_BYTES, accepted.png().length);
+
+        MapApiClient over = new MapApiClient(config(base + "/big-over"));
+        MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class,
+                () -> over.fetchTile("w", "d:dim", 0, 0, null));
+        assertEquals(0, error.statusCode());
+        assertTrue(error.getMessage().contains("too large"));
+    }
+
+    @Test
+    void stalledResponseBodyHitsTheEndToEndDeadline() {
+        MapApiClient client = new MapApiClient(config(base + "/slowbody"), Duration.ofMillis(250));
+        long started = System.nanoTime();
+        MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(error.getMessage().contains("timed out"), error.getMessage());
+        assertTrue(elapsedMillis >= 200 && elapsedMillis < 3000, "elapsed " + elapsedMillis + " ms");
+        stalledBodyRelease.countDown();
+    }
+
+    @Test
+    void stalledErrorBodyPreservesHttpStatus() {
+        MapApiClient client = new MapApiClient(config(base + "/err429stall"), Duration.ofMillis(250));
+        MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
+        assertEquals(429, error.statusCode());
+        assertTrue(error.getMessage().contains("rate limit"), error.getMessage());
+        stalledBodyRelease.countDown();
     }
 
     @Test

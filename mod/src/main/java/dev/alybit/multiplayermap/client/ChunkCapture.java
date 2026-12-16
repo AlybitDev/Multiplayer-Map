@@ -48,7 +48,6 @@ public final class ChunkCapture {
         int baseX = chunkX * Protocol.CHUNK_BLOCKS;
         int baseZ = chunkZ * Protocol.CHUNK_BLOCKS;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        boolean anyOpaque = false;
 
         for (int localZ = 0; localZ < Protocol.CHUNK_BLOCKS; localZ++) {
             for (int localX = 0; localX < Protocol.CHUNK_BLOCKS; localX++) {
@@ -75,13 +74,7 @@ public final class ChunkCapture {
                 int index = localZ * Protocol.CHUNK_BLOCKS + localX;
                 colors[index] = color;
                 heights[index] = topY;
-                if (color != 0) {
-                    anyOpaque = true;
-                }
             }
-        }
-        if (!anyOpaque) {
-            return null;
         }
 
         // Subtle north-west relief shading makes terrain readable without elevation data on the wire.

@@ -45,6 +45,7 @@ public final class Protocol {
     public static final String PATH_TILE = API_PREFIX + "/tile";
     public static final String PATH_META = API_PREFIX + "/meta";
     public static final String PATH_WORLDS = API_PREFIX + "/worlds";
+    public static final String PATH_OVERVIEW = API_PREFIX + "/overview";
     public static final String PATH_VIEWER = "/";
 
     public static final String USER_AGENT = "MultiplayerMap/1.0";

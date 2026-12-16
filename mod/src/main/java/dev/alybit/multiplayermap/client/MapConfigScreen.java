@@ -6,6 +6,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.math.BigDecimal;
@@ -37,6 +38,7 @@ public final class MapConfigScreen extends Screen {
     private String statusMessage = "";
     private boolean statusOk = true;
     private boolean testing;
+    private int testSerial;
 
     public MapConfigScreen(Screen parent, MapClient mapClient) {
         super(Component.literal("Multiplayer Map Settings"));
@@ -67,7 +69,13 @@ public final class MapConfigScreen extends Screen {
         serverField.setHint(Component.literal("https://map.example.com"));
         addRenderableWidget(serverField);
 
-        passwordField = new EditBox(font, layoutLeft, layoutTop + 61, layoutWidth, 20, Component.literal("Map server password"));
+        passwordField = new EditBox(font, layoutLeft, layoutTop + 61, layoutWidth, 20, Component.literal("Server password")) {
+            @Override
+            protected MutableComponent createNarrationMessage() {
+                // Never read the secret aloud when narrator/screen-reader narration is active.
+                return Component.translatable("gui.narrate.editBox", this.getMessage(), Component.literal("hidden"));
+            }
+        };
         passwordField.setMaxLength(256);
         passwordField.setValue(working.password);
         passwordField.setHint(Component.literal("Server password"));
@@ -191,12 +199,15 @@ public final class MapConfigScreen extends Screen {
             return;
         }
         testing = true;
+        final int requestId = ++testSerial;
+        final String testedUrl = working.serverUrl;
+        final String testedPassword = working.password;
         testButton.active = false;
         testButton.setMessage(Component.literal("Testing..."));
         setStatus(true, "Testing connection...");
         MapConfig candidate = working.copy();
         mapClient.testConnection(candidate, (success, message) -> {
-            if (minecraft.gui.screen() != this) {
+            if (minecraft.gui.screen() != this || requestId != testSerial) {
                 return;
             }
             testing = false;
@@ -204,8 +215,24 @@ public final class MapConfigScreen extends Screen {
                 testButton.active = true;
                 testButton.setMessage(Component.literal("Test Connection"));
             }
+            boolean stillMatches = normalizeUrlForCompare(serverField.getValue()).equals(testedUrl)
+                    && passwordField.getValue().equals(testedPassword);
+            if (!stillMatches) {
+                // The URL or password was edited while the request was in flight; the result
+                // describes values that are no longer in the fields.
+                setStatus(true, "");
+                return;
+            }
             setStatus(success, message);
         });
+    }
+
+    private static String normalizeUrlForCompare(String value) {
+        String normalized = value == null ? "" : value.trim();
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
     }
 
     private void save() {
@@ -218,7 +245,14 @@ public final class MapConfigScreen extends Screen {
             setStatus(false, e.getMessage());
             return;
         }
-        mapClient.updateConfig(working);
+        try {
+            mapClient.updateConfig(working);
+        } catch (RuntimeException e) {
+            // Keep the old settings active and the screen open so the player can fix permissions
+            // or disk space and retry instead of silently losing changes on restart.
+            setStatus(false, e.getMessage() == null ? "Could not save configuration." : e.getMessage());
+            return;
+        }
         closeToParent();
     }
 

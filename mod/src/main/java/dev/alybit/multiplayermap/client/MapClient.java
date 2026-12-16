@@ -36,6 +36,8 @@ public final class MapClient {
     private volatile MapApiClient api;
     private volatile String configError = "";
     private volatile String lastError = "";
+    /** Errors from loading the dimension list; kept apart so a later success can clear them. */
+    private volatile String dimensionError = "";
     private volatile long lastErrorAt;
     private volatile ServerInfoHolder serverInfo;
     private volatile long serverStaleAfterSeconds;
@@ -131,7 +133,10 @@ public final class MapClient {
         if (api == null) {
             return configError;
         }
-        return lastError;
+        if (!lastError.isEmpty()) {
+            return lastError;
+        }
+        return dimensionError;
     }
 
     public long lastErrorAt() {
@@ -144,6 +149,14 @@ public final class MapClient {
         }
         lastError = message;
         lastErrorAt = System.currentTimeMillis();
+    }
+
+    private void reportDimensionError(String message) {
+        dimensionError = message == null ? "Could not load map dimensions." : message;
+    }
+
+    private void clearDimensionError() {
+        dimensionError = "";
     }
 
     public void clearError() {
@@ -200,8 +213,12 @@ public final class MapClient {
         String dimension = level.dimension().identifier().toString();
         if (level != lastLevel || !world.equals(currentWorldKey) || !dimension.equals(currentDimensionKey)) {
             lastLevel = level;
+            boolean worldChanged = !world.equals(currentWorldKey);
             currentWorldKey = world;
             currentDimensionKey = dimension;
+            if (worldChanged) {
+                clearDimensionError();
+            }
             sync.onWorldChanged(world, dimension);
         }
         sync.tick(minecraft);
@@ -218,6 +235,7 @@ public final class MapClient {
         serverStaleAfterSeconds = 0L;
         serverClockOffsetMs = 0L;
         clearError();
+        clearDimensionError();
         rebuildApi();
         tiles.clear();
         sync.onWorldChanged(currentWorldKey, currentDimensionKey);
@@ -283,9 +301,10 @@ public final class MapClient {
                 dimensions = client.meta(world).dimensions();
             } catch (RuntimeException e) {
                 dimensions = List.of();
+                String message = e.getMessage() == null ? "Could not load map dimensions." : e.getMessage();
                 minecraft.execute(() -> {
                     if (generation.get() == gen) {
-                        reportError(e.getMessage() == null ? "Could not load map dimensions." : e.getMessage());
+                        reportDimensionError(message);
                     }
                 });
                 return;
@@ -293,6 +312,9 @@ public final class MapClient {
             List<MapApiClient.MetaDimension> result = dimensions;
             minecraft.execute(() -> {
                 if (generation.get() == gen) {
+                    // A successful metadata refresh clears only the metadata error, not an
+                    // unrelated upload or tile error banner.
+                    clearDimensionError();
                     callback.accept(result);
                 }
             });

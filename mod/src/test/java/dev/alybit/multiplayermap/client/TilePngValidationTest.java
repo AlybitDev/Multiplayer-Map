@@ -2,7 +2,12 @@ package dev.alybit.multiplayermap.client;
 
 import org.junit.jupiter.api.Test;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -49,5 +54,32 @@ class TilePngValidationTest {
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class,
                 () -> TileTextureManager.validateTilePng(fakePng(512, 512)));
         assertTrue(error.getMessage().contains("dimensions"));
+    }
+
+    private static byte[] realPng(int width, int height) throws Exception {
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, 0xff336699);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(image, "png", out);
+        return out.toByteArray();
+    }
+
+    @Test
+    void fullDecodeAcceptsValidTileAndRejectsMalformedReplacement() throws Exception {
+        byte[] valid = realPng(256, 256);
+        assertDoesNotThrow(() -> TileTextureManager.validateTileImage(valid));
+
+        // Header looks valid (so validateTilePng passes), but the pixel data is truncated.
+        byte[] truncated = Arrays.copyOf(valid, valid.length / 2);
+        assertDoesNotThrow(() -> TileTextureManager.validateTilePng(truncated));
+        assertThrows(MapApiClient.ApiException.class, () -> TileTextureManager.validateTileImage(truncated));
+
+        // Valid PNG encoding, wrong dimensions.
+        byte[] wrongSize = realPng(64, 64);
+        assertThrows(MapApiClient.ApiException.class, () -> TileTextureManager.validateTileImage(wrongSize));
+
+        // Valid header claiming 256x256 but not actually PNG image data.
+        assertThrows(MapApiClient.ApiException.class, () -> TileTextureManager.validateTileImage(fakePng(256, 256)));
+        assertThrows(MapApiClient.ApiException.class, () -> TileTextureManager.validateTileImage(null));
     }
 }

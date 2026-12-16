@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -150,9 +151,15 @@ public final class MapConfig {
                     writeFreshConfig = true;
                 }
             } catch (Exception e) {
-                LOGGER.warn("Could not parse {}; backing it up and using defaults", path, e);
-                backupCorrupt(path);
-                writeFreshConfig = true;
+                LOGGER.warn("Could not parse {}; using defaults", path, e);
+                if (backupCorrupt(path)) {
+                    writeFreshConfig = true;
+                } else {
+                    // Never destroy the only copy of an unreadable file just because the backup
+                    // failed (for example due to permissions or a full disk).
+                    LOGGER.warn("Could not back up unreadable config {}; leaving it untouched and using defaults in memory", path);
+                    writeFreshConfig = false;
+                }
             }
         }
         if (config == null) {
@@ -160,20 +167,31 @@ public final class MapConfig {
         }
         config.sanitize();
         if (writeFreshConfig) {
-            config.save(path);
+            try {
+                config.save(path);
+            } catch (RuntimeException e) {
+                LOGGER.error("Could not write default config {}", path, e);
+            }
         }
         return config;
     }
 
-    private static void backupCorrupt(Path path) {
+    private static boolean backupCorrupt(Path path) {
         try {
             Path backup = path.resolveSibling(path.getFileName() + ".corrupt.bak");
             Files.copy(path, backup, StandardCopyOption.REPLACE_EXISTING);
+            return true;
         } catch (IOException e) {
             LOGGER.warn("Could not back up unreadable config {}", path, e);
+            return false;
         }
     }
 
+    /**
+     * Writes the config atomically. Failures are propagated as {@link UncheckedIOException} so
+     * callers keep the previous settings active and can show an error instead of pretending the
+     * save succeeded.
+     */
     public void save(Path path) {
         try {
             Path parent = path.toAbsolutePath().getParent();
@@ -193,7 +211,7 @@ public final class MapConfig {
                 Files.deleteIfExists(temp);
             }
         } catch (IOException e) {
-            LOGGER.error("Could not save config {}", path, e);
+            throw new UncheckedIOException("Could not write config file " + path + ": " + e.getMessage(), e);
         }
     }
 

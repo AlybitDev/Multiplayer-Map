@@ -8,6 +8,11 @@ import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -69,10 +74,15 @@ public final class TileTextureManager {
     public Identifier textureFor(TileKey key, long nowMillis) {
         Entry entry = entries.get(key);
         if (entry == null) {
+            // Admit only when the cache has room (or an older settled entry can be evicted). If
+            // every slot is busy with an in-flight request, defer this key to a later frame instead
+            // of creating an entry that eviction could immediately drop or bypassing the limit.
+            if (!ensureAdmissionSlot()) {
+                return null;
+            }
             entry = new Entry(key);
             entry.lastUsed = nowMillis;
             entries.put(key, entry);
-            evictIfNeeded();
         }
         entry.lastUsed = nowMillis;
 
@@ -138,6 +148,10 @@ public final class TileTextureManager {
                 MapApiClient.TileResult result = api.fetchTile(key.world(), key.dimension(), key.rx(), key.rz(), etag);
                 if (result.status() == 200) {
                     validateTilePng(result.png());
+                    // Decode fully on the worker thread before this tile can replace a known-good
+                    // texture: TextureManager.getTexture() falls back to a missing texture instead
+                    // of throwing, so a header-only check is not enough.
+                    validateTileImage(result.png());
                 }
                 minecraft.execute(() -> applyResult(key, entry, generation, result));
             } catch (RuntimeException e) {
@@ -224,6 +238,7 @@ public final class TileTextureManager {
         if (entry.state != State.LOADED) {
             entry.state = State.ERROR;
         }
+        evictIfNeeded();
         client.reportError(message);
     }
 
@@ -232,8 +247,20 @@ public final class TileTextureManager {
         return Math.min(ERROR_RETRY_MAX_MILLIS, ERROR_RETRY_BASE_MILLIS << shift);
     }
 
+    private boolean ensureAdmissionSlot() {
+        if (entries.size() < MAX_ENTRIES) {
+            return true;
+        }
+        evictUntil(MAX_ENTRIES - 1);
+        return entries.size() < MAX_ENTRIES;
+    }
+
     private void evictIfNeeded() {
-        while (entries.size() > MAX_ENTRIES) {
+        evictUntil(MAX_ENTRIES);
+    }
+
+    private void evictUntil(int targetSize) {
+        while (entries.size() > targetSize) {
             Entry victim = null;
             for (Entry candidate : entries.values()) {
                 if (candidate.inFlight) {
@@ -249,6 +276,11 @@ public final class TileTextureManager {
             entries.remove(victim.key);
             release(victim);
         }
+    }
+
+    /** Package-private test accessor: number of entries currently retained by the cache. */
+    int cachedEntryCount() {
+        return entries.size();
     }
 
     /** Checks the PNG signature and IHDR dimensions before handing bytes to NativeImage. */
@@ -268,6 +300,19 @@ public final class TileTextureManager {
         int height = readIntBigEndian(png, 20);
         if (width != Protocol.TILE_PIXELS || height != Protocol.TILE_PIXELS) {
             throw new MapApiClient.ApiException("Map server returned a tile with unexpected dimensions.", 200);
+        }
+    }
+
+    /** Fully decodes the PNG so malformed data is rejected before a tile texture is replaced. */
+    static void validateTileImage(byte[] png) {
+        BufferedImage image;
+        try (InputStream in = new ByteArrayInputStream(png)) {
+            image = ImageIO.read(in);
+        } catch (IOException | RuntimeException e) {
+            throw new MapApiClient.ApiException("Map server returned an invalid tile image.", 200);
+        }
+        if (image == null || image.getWidth() != Protocol.TILE_PIXELS || image.getHeight() != Protocol.TILE_PIXELS) {
+            throw new MapApiClient.ApiException("Map server returned an invalid tile image.", 200);
         }
     }
 

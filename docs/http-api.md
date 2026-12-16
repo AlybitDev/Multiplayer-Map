@@ -15,7 +15,7 @@ Timestamps are server-clock epoch milliseconds. Client-supplied timestamps are n
 - Every `/api/v1/*` endpoint requires `Authorization: Bearer <password>`. Missing/invalid tokens return `401` with `WWW-Authenticate: Bearer realm="multiplayer-map"`. Passwords are 1–256 printable ASCII characters (`0x21`–`0x7E`, no whitespace).
 - API requests are rate limited per client address (default 600/minute). Over the limit returns `429` with `Retry-After` seconds and `{ "ok": false, "error": "Too many requests" }`. `GET /healthz`, `/` and `/favicon.ico` are not rate limited.
 - If `trustProxy` is enabled on the server, the first value of `X-Forwarded-For` is used as the client address; otherwise the TCP peer address is used.
-- Default request body cap: 1,048,576 bytes (configurable `maxBodyBytes`), enforced on `Content-Length` and while reading, including **after** gzip decompression. Larger bodies return `413`.
+- Default request body cap: 1,048,576 bytes (configurable `maxBodyBytes`), enforced on `Content-Length`, on raw bytes read from the network **before** gzip decompression (including chunked bodies without `Content-Length`), and on decoded bytes **after** decompression. Larger bodies return `413`.
 - Maximum 128 chunks per ingest request; maximum 16 regions per freshness request.
 
 Identifiers:
@@ -118,6 +118,8 @@ Request body:
 - `pixels`: standard Base64 decoding to exactly **1024 bytes**: 16×16 pixels, row-major (north→south, west→east), 4 bytes per pixel in R, G, B, A order. Alpha 0 marks missing data.
 - The whole batch is validated before anything is stored; any invalid chunk rejects the request with `400` and **no** chunks from that request are written.
 - The server computes the content hash (first 8 bytes of SHA-256 over the 1024 pixel bytes), timestamps all chunks with its own clock, and replaces existing chunks (last accepted upload wins).
+- A transparent chunk (all alpha bytes 0) is stored normally so cleared terrain stops being shown; its hash and timestamp still appear in freshness metadata, preventing upload loops. `Content-Type` must be exactly `application/json` (an optional `; charset=...` parameter is allowed); `application/jsonp` and similar types return `415`.
+- Storage failures (for example a full disk) after some regions in a batch have already been committed return `500`. Those already-written regions stay committed, their cached tiles/overview are invalidated, and cached stats are dropped so the next metadata read rescans disk. Retrying the same batch is safe. Validation failures never write anything.
 - Server response:
 
 ```json
@@ -167,9 +169,11 @@ Returns a 256×256 RGBA PNG tile for one region (16×16 chunks = 256×256 blocks
 - `Content-Type: image/png`
 - `ETag: "<sha256-of-png>"`
 - `Cache-Control: no-cache`
-- `X-Map-Chunks: <number of stored chunks in this region>`
+- `X-Map-Chunks: <number of stored chunks in this region that contain at least one visible (alpha != 0) pixel>`
 
-Send `If-None-Match: "<etag>"` to revalidate; an unchanged tile returns `304 Not Modified` with an empty body and the same `ETag`. Tiles are cached in memory and invalidated when any chunk in the region is uploaded.
+`X-Map-Chunks: 0` means the tile has no visible terrain (unexplored or explicitly cleared chunks), letting clients distinguish blank tiles from explored map data.
+
+Send `If-None-Match: "<etag>"` to revalidate; an unchanged tile returns `304 Not Modified` with an empty body and the same `ETag`. Tiles are cached in memory and invalidated when any chunk in the region is uploaded; a tile build that overlaps an invalidation is never cached, so a stale pre-upload image cannot be served after an ingest response.
 
 ```bash
 curl --fail-with-body -H "Authorization: Bearer $MPMAP_PASSWORD" \
@@ -177,9 +181,22 @@ curl --fail-with-body -H "Authorization: Bearer $MPMAP_PASSWORD" \
   -o tile.png
 ```
 
+## `GET /api/v1/overview?world=<world>&dimension=<dimension>`
+
+Returns a downscaled RGBA PNG overview of the whole explored bounding box for a dimension (maximum axis 512 px, aspect ratio preserved). Used by the web viewer when zoomed far out or when Fit needs more detail tiles than the normal request budget allows. Returns `404` when the dimension has no stored chunks.
+
+Headers on `200`:
+
+- `Content-Type: image/png`
+- `ETag: "<sha256-of-png>"`
+- `Cache-Control: no-cache`
+- `X-Map-Width`, `X-Map-Height`: overview pixel dimensions
+
+`If-None-Match` is supported (`304 Not Modified`). Overviews are cached in memory and invalidated when any chunk in the dimension is uploaded.
+
 ## Web viewer
 
-`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out.
+`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`, `overview`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out. The password input has no `name` attribute, so a native form submission cannot place the credential in a URL; requests have end-to-end deadlines including body reads, sign-out aborts them, and stale responses from older sessions/selections are ignored. When the current zoom is below the per-tile budget, the viewer draws the `/overview` image at the explored bounds; zooming in switches to ordinary tiles.
 
 ## Storage layout
 

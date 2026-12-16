@@ -43,7 +43,7 @@ public final class MinimapRenderer {
         String world = mapClient.currentWorldKey();
         String dimension = mapClient.currentDimensionKey();
         if (mapClient.isConfigured() && !world.isEmpty() && !dimension.isEmpty()) {
-            double blocksX = Math.max(1.0, pixelsPerBlock);
+            double blocksX = minimapPixelsPerBlock(pixelsPerBlock);
             double halfBlocks = (size / 2.0) / blocksX;
             double playerX = player.getX();
             double playerZ = player.getZ();
@@ -105,5 +105,16 @@ public final class MinimapRenderer {
             graphics.fill(labelX - 3, labelY - 2, labelX + width + 3, labelY + font.lineHeight + 1, LABEL_BACKGROUND);
             graphics.text(font, coords, labelX, labelY, LABEL_TEXT, false);
         }
+    }
+
+    /**
+     * Minimap scale in pixels per block. The supported range is 0.5–2.0; both sub-unit steps
+     * (0.5 and 0.75) must remain effective rather than being clamped up to 1.0.
+     */
+    static double minimapPixelsPerBlock(double configuredZoom) {
+        if (Double.isNaN(configuredZoom)) {
+            return 1.0;
+        }
+        return Math.max(0.5, Math.min(2.0, configuredZoom));
     }
 }

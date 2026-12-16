@@ -1,5 +1,6 @@
 package dev.alybit.multiplayermap.server;
 
+import dev.alybit.multiplayermap.common.AuthToken;
 import dev.alybit.multiplayermap.common.Hashing;
 
 /**
@@ -32,7 +33,9 @@ public final class AuthService {
             return false;
         }
         String token = trimmed.substring(BEARER_PREFIX.length()).trim();
-        if (token.isEmpty()) {
+        // Enforce the same token format as plaintext configuration, the mod and the viewer,
+        // even when the expected value came from a precomputed passwordSha256 digest.
+        if (!AuthToken.isValidPassword(token)) {
             return false;
         }
         byte[] presentedHash = Hashing.sha256(token);

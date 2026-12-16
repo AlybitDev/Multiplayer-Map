@@ -29,9 +29,9 @@ Requirements: JDK 25 and an internet connection for the first Gradle run. The Gr
 ```
 
 - Client config for dev runs: `mod/run/config/multiplayermap.json` (ignored by git).
-- Server dev config: copy `server/config.example.json` or pass `MPMAP_PASSWORD` in the environment.
+- Server dev config: either pass `MPMAP_PASSWORD` in the environment, or copy `server/config.example.json` to `server/config.json`, replace the placeholder `passwordSha256` with the digest of a password you choose (`printf '%s' 'your-password' | sha256sum`), and start the server with `--config server/config.json`. The example placeholder is intentionally invalid so the server refuses to start until it is set. `server/config.json` is ignored by git.
 - The server web viewer lives in `server/src/main/resources/web/index.html`; it is bundled into the server jar.
-- You can try the viewer without Minecraft by pointing the mod at a test server, or by uploading chunks through the HTTP API (see `docs/http-api.md`).
+- You can try the viewer without launching Minecraft by uploading chunks through the HTTP API (see `docs/http-api.md`). Pointing the mod at a test server requires a running Minecraft client, a loaded world and a player, so it is not a Minecraft-free viewer test.
 
 ## What reviewers (and CodeRabbit) look for
 

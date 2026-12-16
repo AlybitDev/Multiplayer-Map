@@ -9,6 +9,7 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -111,5 +112,53 @@ class TileServiceTest {
         assertFalse(TileService.etagMatches("\"other\"", etag));
         assertFalse(TileService.etagMatches(null, etag));
         assertFalse(TileService.etagMatches("\"abc\"", null));
+    }
+
+    @Test
+    void transparentStoredChunksDoNotCountAsVisibleTerrain() throws Exception {
+        RegionStore store = new RegionStore(tempDir, 8);
+        TileService tiles = new TileService(store, 8);
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, new byte[Protocol.CHUNK_PIXEL_BYTES])), 1L);
+        TileService.Tile blank = tiles.getTile("w", "d:dim", 0, 0);
+        assertEquals(0, blank.chunkCount());
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(blank.png()));
+        assertEquals(0, image.getRGB(0, 0) >>> 24);
+
+        // A stored transparent chunk is still visible through freshness metadata and stats.
+        assertEquals(1, store.listPresentChunks("w", "d:dim", 0, 0).size());
+        assertEquals(1, store.statsFor("w", "d:dim").chunks());
+
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff336699))), 2L);
+        tiles.invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(0, 0)));
+        assertEquals(1, tiles.getTile("w", "d:dim", 0, 0).chunkCount());
+    }
+
+    @Test
+    void overlappingInvalidationPreventsCachingAPreUploadBuild() throws Exception {
+        RegionStore store = new RegionStore(tempDir.resolve("race-data"), 8);
+        byte[] oldPixels = solidPixels(0xff111111);
+        byte[] newPixels = solidPixels(0xff222222);
+        store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, oldPixels)), 1L);
+
+        AtomicBoolean overlapOnce = new AtomicBoolean(true);
+        TileService[] holder = new TileService[1];
+        holder[0] = new TileService(store, 8, () -> {
+            if (overlapOnce.compareAndSet(true, false)) {
+                // Simulates an upload committing and invalidating while the first build is in flight.
+                store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, newPixels)), 2L);
+                holder[0].invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(0, 0)));
+            }
+        });
+
+        TileService.Tile tile = holder[0].getTile("w", "d:dim", 0, 0);
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(tile.png()));
+        assertEquals(0xff222222, image.getRGB(0, 0), "the stale pre-upload tile must not be returned");
+        assertEquals(1, tile.chunkCount());
+
+        TileService.Tile cached = holder[0].getTile("w", "d:dim", 0, 0);
+        assertEquals(tile.etag(), cached.etag());
+        BufferedImage cachedImage = ImageIO.read(new ByteArrayInputStream(cached.png()));
+        assertEquals(0xff222222, cachedImage.getRGB(0, 0));
+        assertFalse(overlapOnce.get());
     }
 }

@@ -1,15 +1,18 @@
 package dev.alybit.multiplayermap.client;
 
+import com.google.gson.Gson;
 import dev.alybit.multiplayermap.common.Validation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MapConfigTest {
@@ -52,10 +55,18 @@ class MapConfigTest {
         config.minimapZoom = Double.NaN;
         config.minimapSize = -10;
         config.refreshIntervalMinutes = 999_999;
+        config.rescanIntervalSeconds = 100_000;
         config.sanitize();
         assertEquals(1.0, config.minimapZoom);
         assertEquals(64, config.minimapSize);
         assertEquals(10_080, config.refreshIntervalMinutes);
+        assertEquals(86_400, config.rescanIntervalSeconds);
+
+        config.refreshIntervalMinutes = Integer.MAX_VALUE;
+        config.rescanIntervalSeconds = Integer.MAX_VALUE;
+        config.sanitize();
+        assertEquals(10_080, config.refreshIntervalMinutes);
+        assertEquals(86_400, config.rescanIntervalSeconds);
     }
 
     @Test
@@ -133,8 +144,57 @@ class MapConfigTest {
         assertEquals("http://localhost:8787", recovered.normalizedServerUrl());
         assertTrue(Files.isRegularFile(tempDir.resolve("corrupt.json.corrupt.bak")));
         assertEquals("{ this is not json", Files.readString(tempDir.resolve("corrupt.json.corrupt.bak")));
-        // The corrupt original is replaced with a fresh, valid config.
-        assertEquals("http://localhost:8787", MapConfig.load(corrupt).normalizedServerUrl());
+        // Read and parse the repaired file directly: a second load() could return defaults even if
+        // the corrupt file had never been replaced on disk.
+        String repairedText = Files.readString(corrupt);
+        assertFalse(repairedText.contains("this is not json"));
+        MapConfig repairedOnDisk = new Gson().fromJson(repairedText, MapConfig.class);
+        repairedOnDisk.sanitize();
+        assertEquals("http://localhost:8787", repairedOnDisk.normalizedServerUrl());
+    }
+
+    @Test
+    void failedBackupLeavesCorruptFileUntouchedAndUsesDefaultsInMemory() throws Exception {
+        Path corrupt = tempDir.resolve("unbackupable.json");
+        String original = "{ definitely not json";
+        Files.writeString(corrupt, original);
+        // Make the backup destination impossible to create as a file.
+        Path backup = tempDir.resolve("unbackupable.json.corrupt.bak");
+        Files.createDirectory(backup);
+        Files.writeString(backup.resolve("keep"), "x");
+
+        MapConfig loaded = MapConfig.load(corrupt);
+        assertEquals("http://localhost:8787", loaded.normalizedServerUrl());
+        assertEquals(original, Files.readString(corrupt), "the unreadable original must not be overwritten");
+        assertTrue(Files.isDirectory(backup));
+    }
+
+    @Test
+    void saveFailureIsPropagatedAndUpdateConfigKeepsOldSettings() throws Exception {
+        // Make the target path an unwritable non-empty directory so the atomic move fails.
+        Path unwritable = tempDir.resolve("config-is-a-directory");
+        Files.createDirectory(unwritable);
+        Files.writeString(unwritable.resolve("blocker"), "x");
+        MapConfig candidate = new MapConfig();
+        candidate.password = "pw";
+        assertThrows(UncheckedIOException.class, () -> candidate.save(unwritable));
+
+        MapConfig initial = new MapConfig();
+        initial.serverUrl = "http://127.0.0.1:1";
+        initial.password = "initial-password";
+        initial.minimapAnchorX = 1.0;
+        initial.minimapAnchorY = 0.0;
+        MapClient client = new MapClient(initial, unwritable);
+
+        MapConfig changed = initial.copy();
+        changed.serverUrl = "http://127.0.0.1:2";
+        assertThrows(UncheckedIOException.class, () -> client.updateConfig(changed));
+        assertEquals("http://127.0.0.1:1", client.config().serverUrl, "failed save must not activate new settings");
+        assertEquals("initial-password", client.config().password);
+
+        assertThrows(UncheckedIOException.class, () -> client.updateMinimapLayout(0.25, 0.75));
+        assertEquals(1.0, client.config().minimapAnchorX);
+        assertEquals(0.0, client.config().minimapAnchorY);
     }
 
     @Test

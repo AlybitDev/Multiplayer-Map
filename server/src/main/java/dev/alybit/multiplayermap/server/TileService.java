@@ -28,14 +28,25 @@ public final class TileService {
     private final int tilePixels;
     private final int maxEntries;
     private final Map<TileKey, Tile> cache;
+    private final Runnable afterBuildHook;
+    /** Bumped on every invalidation while holding {@link #cache}; prevents caching pre-upload builds. */
+    private long generation;
 
     public TileService(RegionStore store, int cacheSize) {
+        this(store, cacheSize, () -> {
+        });
+    }
+
+    /** Package-private test seam: runs after a tile is built and before it is cached. */
+    TileService(RegionStore store, int cacheSize, Runnable afterBuildHook) {
         if (cacheSize < 1) {
             throw new IllegalArgumentException("cacheSize must be at least 1");
         }
         this.store = store;
         this.tilePixels = Protocol.TILE_PIXELS;
         this.maxEntries = cacheSize;
+        this.afterBuildHook = afterBuildHook == null ? () -> {
+        } : afterBuildHook;
         this.cache = new LinkedHashMap<>(16, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<TileKey, Tile> eldest) {
@@ -46,26 +57,37 @@ public final class TileService {
 
     public Tile getTile(String world, String dimension, int rx, int rz) {
         TileKey key = new TileKey(world, dimension, rx, rz);
-        synchronized (cache) {
-            Tile cached = cache.get(key);
-            if (cached != null) {
-                return cached;
+        while (true) {
+            long buildGeneration;
+            synchronized (cache) {
+                Tile cached = cache.get(key);
+                if (cached != null) {
+                    return cached;
+                }
+                buildGeneration = generation;
+            }
+            Tile built = buildTile(world, dimension, rx, rz);
+            afterBuildHook.run();
+            synchronized (cache) {
+                if (generation != buildGeneration) {
+                    // An upload invalidated this region while we were building. The built tile
+                    // may contain pixels from before that upload, so rebuild instead of caching it.
+                    continue;
+                }
+                Tile existing = cache.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+                cache.put(key, built);
+                return built;
             }
         }
-        Tile built = buildTile(world, dimension, rx, rz);
-        synchronized (cache) {
-            Tile existing = cache.get(key);
-            if (existing != null) {
-                return existing;
-            }
-            cache.put(key, built);
-        }
-        return built;
     }
 
     /** Drops cached tiles after chunks in those regions changed. */
     public void invalidate(String world, String dimension, Collection<RegionStore.RegionKey> regions) {
         synchronized (cache) {
+            generation++;
             for (RegionStore.RegionKey region : regions) {
                 cache.remove(new TileKey(world, dimension, region.rx(), region.rz()));
             }
@@ -74,6 +96,7 @@ public final class TileService {
 
     public void clearCache() {
         synchronized (cache) {
+            generation++;
             cache.clear();
         }
     }
@@ -90,10 +113,10 @@ public final class TileService {
                 if (region[entryOffset] == 0) {
                     continue;
                 }
-                chunkCount++;
                 int localChunkX = index % Protocol.CHUNKS_PER_TILE;
                 int localChunkZ = index / Protocol.CHUNKS_PER_TILE;
                 int pixelBase = entryOffset + RegionStore.ENTRY_HEADER_BYTES;
+                boolean hasVisiblePixels = false;
                 for (int py = 0; py < Protocol.CHUNK_BLOCKS; py++) {
                     int tileRow = (localChunkZ * Protocol.CHUNK_BLOCKS + py) * tilePixels
                             + localChunkX * Protocol.CHUNK_BLOCKS;
@@ -105,7 +128,15 @@ public final class TileService {
                         int b = region[source + 2] & 0xff;
                         int a = region[source + 3] & 0xff;
                         pixels[tileRow + px] = (a << 24) | (r << 16) | (g << 8) | b;
+                        if (a != 0) {
+                            hasVisiblePixels = true;
+                        }
                     }
+                }
+                if (hasVisiblePixels) {
+                    // "X-Map-Chunks" counts chunks that contribute visible terrain, so clients can
+                    // tell a blank tile (or an explicitly cleared chunk) apart from explored map data.
+                    chunkCount++;
                 }
             }
         }
