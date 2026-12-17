@@ -50,6 +50,7 @@ class MinimapZoomTest {
         assertEquals(1.0, MapConfigScreen.sizeToSlider(512), 1e-9);
         assertEquals(64, MapConfigScreen.sliderToSize(0.0));
         assertEquals(128, MapConfigScreen.sliderToSize(MapConfigScreen.sizeToSlider(128)));
+        assertEquals(100, MapConfigScreen.sliderToSize(MapConfigScreen.sizeToSlider(100)));
         assertEquals(512, MapConfigScreen.sliderToSize(1.0));
         assertEquals(512, MapConfigScreen.sliderToSize(5.0));
         assertEquals(64, MapConfigScreen.sliderToSize(-5.0));

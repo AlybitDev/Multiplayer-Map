@@ -235,6 +235,7 @@ public final class OverviewTextureManager {
             identifier = textures.create(result.png());
         } catch (RuntimeException e) {
             LOGGER.warn("Could not create overview texture for {}", key, e);
+            entry.refreshRequested = false;
             entry.failures++;
             entry.nextAttemptAt = now + retryDelay(entry.failures);
             if (entry.state != State.LOADED) {
@@ -343,10 +344,11 @@ public final class OverviewTextureManager {
                 || result.width() > MAX_DIMENSION || result.height() > MAX_DIMENSION) {
             throw new MapApiClient.ApiException("Map server returned an overview with unexpected dimensions.", 200);
         }
-        long worldBorder = Protocol.MAX_WORLD_BORDER_BLOCKS;
+        long minAllowed = -Protocol.MAX_WORLD_BORDER_BLOCKS;
+        long maxAllowed = Protocol.MAX_WORLD_BORDER_BLOCKS + Protocol.CHUNK_BLOCKS;
         if (result.minX() >= result.maxX() || result.minZ() >= result.maxZ()
-                || result.minX() < -worldBorder || result.maxX() > worldBorder
-                || result.minZ() < -worldBorder || result.maxZ() > worldBorder) {
+                || result.minX() < minAllowed || result.maxX() > maxAllowed
+                || result.minZ() < minAllowed || result.maxZ() > maxAllowed) {
             throw new MapApiClient.ApiException("Invalid response from map server.", 200);
         }
         if (result.status() == 200) {

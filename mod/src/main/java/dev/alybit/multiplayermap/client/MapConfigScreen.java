@@ -182,7 +182,7 @@ public final class MapConfigScreen extends Screen {
         double value = Math.max(0.0, Math.min(1.0, sliderValue));
         double raw = MapConfig.MINIMAP_SIZE_MIN
                 + value * (MapConfig.MINIMAP_SIZE_MAX - MapConfig.MINIMAP_SIZE_MIN);
-        int rounded = (int) Math.round(raw / 16.0) * 16;
+        int rounded = (int) Math.round(raw);
         return Math.max(MapConfig.MINIMAP_SIZE_MIN, Math.min(MapConfig.MINIMAP_SIZE_MAX, rounded));
     }
 

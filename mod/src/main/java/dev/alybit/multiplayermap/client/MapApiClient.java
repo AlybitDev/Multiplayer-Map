@@ -341,10 +341,11 @@ public final class MapApiClient {
         long minZ = requireHeaderLong(result, "X-Map-Min-Z");
         long maxX = requireHeaderLong(result, "X-Map-Max-X");
         long maxZ = requireHeaderLong(result, "X-Map-Max-Z");
-        long worldBorder = Protocol.MAX_WORLD_BORDER_BLOCKS;
+        long minAllowed = -Protocol.MAX_WORLD_BORDER_BLOCKS;
+        long maxAllowed = Protocol.MAX_WORLD_BORDER_BLOCKS + Protocol.CHUNK_BLOCKS;
         if (minX >= maxX || minZ >= maxZ
-                || minX < -worldBorder || maxX > worldBorder
-                || minZ < -worldBorder || maxZ > worldBorder) {
+                || minX < minAllowed || maxX > maxAllowed
+                || minZ < minAllowed || maxZ > maxAllowed) {
             throw new ApiException("Invalid response from map server.", result.status());
         }
         String etag = result.etag() != null ? result.etag() : ifNoneMatch;

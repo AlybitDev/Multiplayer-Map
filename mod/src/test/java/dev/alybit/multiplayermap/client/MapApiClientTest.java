@@ -152,6 +152,9 @@ class MapApiClientTest {
         } else if (path.startsWith("/overviewbadtype/")) {
             mode = "overviewbadtype";
             path = path.substring("/overviewbadtype".length());
+        } else if (path.startsWith("/overviewextreme/")) {
+            mode = "overviewextreme";
+            path = path.substring("/overviewextreme".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -271,7 +274,8 @@ class MapApiClientTest {
                 respond(exchange, 200, "application/json", json.toString());
                 return;
             }
-            case "overviewok", "overview304", "overviewbadheaders", "overviewbadbounds", "overviewbadtype" -> {
+            case "overviewok", "overview304", "overviewbadheaders", "overviewbadbounds", "overviewbadtype",
+                 "overviewextreme" -> {
                 if (!path.equals("/api/v1/overview")) {
                     respond(exchange, 404, "application/json", "{\"ok\":false}");
                     return;
@@ -280,10 +284,14 @@ class MapApiClientTest {
                 exchange.getResponseHeaders().set("ETag", "\"ov-1\"");
                 exchange.getResponseHeaders().set("X-Map-Width", "512");
                 exchange.getResponseHeaders().set("X-Map-Height", "91");
-                exchange.getResponseHeaders().set("X-Map-Min-X", "-1120");
-                exchange.getResponseHeaders().set("X-Map-Min-Z", "-1280");
-                exchange.getResponseHeaders().set("X-Map-Max-X", "10272");
-                exchange.getResponseHeaders().set("X-Map-Max-Z", "752");
+                exchange.getResponseHeaders().set("X-Map-Min-X",
+                        mode.equals("overviewextreme") ? "-30000000" : "-1120");
+                exchange.getResponseHeaders().set("X-Map-Min-Z",
+                        mode.equals("overviewextreme") ? "-30000000" : "-1280");
+                exchange.getResponseHeaders().set("X-Map-Max-X",
+                        mode.equals("overviewextreme") ? "30000016" : "10272");
+                exchange.getResponseHeaders().set("X-Map-Max-Z",
+                        mode.equals("overviewextreme") ? "30000016" : "752");
                 if (mode.equals("overviewbadheaders")) {
                     exchange.getResponseHeaders().set("X-Map-Width", "not-a-number");
                 }
@@ -507,6 +515,12 @@ class MapApiClientTest {
         assertEquals(512, notModified.width());
         assertEquals(91, notModified.height());
         assertEquals("\"ov-1\"", lastIfNoneMatch.get());
+
+        MapApiClient extreme = new MapApiClient(config(base + "/overviewextreme"));
+        MapApiClient.OverviewResult edge = extreme.fetchOverview("w", "d:dim", null);
+        assertEquals(-30_000_000L, edge.minX());
+        assertEquals(30_000_016L, edge.maxX());
+        assertEquals(30_000_016L, edge.maxZ());
     }
 
     @Test
