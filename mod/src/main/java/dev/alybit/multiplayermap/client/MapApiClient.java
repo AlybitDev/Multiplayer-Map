@@ -81,6 +81,12 @@ public final class MapApiClient {
     public record MetaResult(String world, List<MetaDimension> dimensions) {
     }
 
+    public record WorldSummary(String world, List<MetaDimension> dimensions) {
+    }
+
+    public record WorldsResult(long serverTime, List<WorldSummary> worlds) {
+    }
+
     public record UploadChunk(int x, int z, byte[] pixels) {
     }
 
@@ -314,22 +320,45 @@ public final class MapApiClient {
         HttpResult result = send("GET", Protocol.PATH_META, query, null, false, null, MAX_JSON_RESPONSE_BYTES);
         try {
             JsonObject root = parseObject(result);
-            List<MetaDimension> dimensions = new ArrayList<>();
-            for (JsonElement element : requireArray(root, "dimensions")) {
-                if (!element.isJsonObject()) {
-                    throw new JsonParseException("Dimension entry is not an object");
-                }
-                JsonObject object = element.getAsJsonObject();
-                dimensions.add(new MetaDimension(
-                        requireString(object, "dimension"),
-                        requireInt(object, "chunks"),
-                        requireInt(object, "regions"),
-                        requireLong(object, "lastUpdatedAt")));
-            }
-            return new MetaResult(requireString(root, "world"), dimensions);
+            return new MetaResult(requireString(root, "world"), parseDimensions(root));
         } catch (RuntimeException e) {
             throw invalidResponse(result, e);
         }
+    }
+
+    public WorldsResult worlds() {
+        HttpResult result = send("GET", Protocol.PATH_WORLDS, null, null, false, null, MAX_JSON_RESPONSE_BYTES);
+        try {
+            JsonObject root = parseObject(result);
+            long serverTime = requireLong(root, "serverTime");
+            List<WorldSummary> worlds = new ArrayList<>();
+            for (JsonElement element : requireArray(root, "worlds")) {
+                if (!element.isJsonObject()) {
+                    throw new JsonParseException("World entry is not an object");
+                }
+                JsonObject object = element.getAsJsonObject();
+                worlds.add(new WorldSummary(requireString(object, "world"), parseDimensions(object)));
+            }
+            return new WorldsResult(serverTime, worlds);
+        } catch (RuntimeException e) {
+            throw invalidResponse(result, e);
+        }
+    }
+
+    private static List<MetaDimension> parseDimensions(JsonObject owner) {
+        List<MetaDimension> dimensions = new ArrayList<>();
+        for (JsonElement element : requireArray(owner, "dimensions")) {
+            if (!element.isJsonObject()) {
+                throw new JsonParseException("Dimension entry is not an object");
+            }
+            JsonObject object = element.getAsJsonObject();
+            dimensions.add(new MetaDimension(
+                    requireString(object, "dimension"),
+                    requireInt(object, "chunks"),
+                    requireInt(object, "regions"),
+                    requireLong(object, "lastUpdatedAt")));
+        }
+        return dimensions;
     }
 
     private record HttpResult(int status, byte[] body, String etag, String contentType, String bodyError) {
