@@ -47,10 +47,10 @@ class MapConfigTest {
         config.rescanIntervalSeconds = 0;
         config.sanitize();
         assertEquals("https://map.example.com/base", config.normalizedServerUrl());
-        assertEquals(2.0, config.minimapZoom);
+        assertEquals(4.0, config.minimapZoom);
         assertEquals(0.0, config.minimapAnchorX);
         assertEquals(1.0, config.minimapAnchorY);
-        assertEquals(256, config.minimapSize);
+        assertEquals(512, config.minimapSize);
         assertEquals(1, config.refreshIntervalMinutes);
         assertEquals(30, config.rescanIntervalSeconds);
 
@@ -69,6 +69,34 @@ class MapConfigTest {
         config.sanitize();
         assertEquals(10_080, config.refreshIntervalMinutes);
         assertEquals(86_400, config.rescanIntervalSeconds);
+    }
+
+    @Test
+    void minimapRangesPreserveTheirLimitsAndClampOutsideValues() {
+        MapConfig config = new MapConfig();
+        config.minimapZoom = 0.25;
+        config.minimapSize = 64;
+        config.sanitize();
+        assertEquals(0.25, config.minimapZoom);
+        assertEquals(64, config.minimapSize);
+
+        config.minimapZoom = 0.1;
+        config.minimapSize = 63;
+        config.sanitize();
+        assertEquals(0.25, config.minimapZoom);
+        assertEquals(64, config.minimapSize);
+
+        config.minimapZoom = 4.0;
+        config.minimapSize = 512;
+        config.sanitize();
+        assertEquals(4.0, config.minimapZoom);
+        assertEquals(512, config.minimapSize);
+
+        config.minimapZoom = 4.1;
+        config.minimapSize = 513;
+        config.sanitize();
+        assertEquals(4.0, config.minimapZoom);
+        assertEquals(512, config.minimapSize);
     }
 
     @Test

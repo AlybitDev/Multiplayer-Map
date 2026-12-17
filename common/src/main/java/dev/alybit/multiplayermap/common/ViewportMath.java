@@ -8,14 +8,27 @@ public final class ViewportMath {
     private ViewportMath() {
     }
 
-    public static final double MIN_ZOOM = 0.25;
+    public static final double MIN_ZOOM = 0.0025;
     public static final double MAX_ZOOM = 8.0;
+    /** Above this many region tiles per screen axis the mod switches to the server overview. */
+    public static final int MAX_TILES_PER_AXIS = 12;
 
     public static double clampZoom(double zoom) {
         if (Double.isNaN(zoom)) {
             return 1.0;
         }
         return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+    }
+
+    /**
+     * True when the viewport spans too many region tiles at this zoom. Callers then use the
+     * server-rendered overview image instead of requesting individual tiles far outside the
+     * normal request budget.
+     */
+    public static boolean shouldUseOverview(double pixelsPerBlock, double viewportWidth, double viewportHeight) {
+        double largestAxis = Math.max(viewportWidth, viewportHeight);
+        double minTileZoom = Math.max(MIN_ZOOM, largestAxis / (Protocol.TILE_PIXELS * (double) MAX_TILES_PER_AXIS));
+        return pixelsPerBlock < minTileZoom;
     }
 
     /** World block X at a screen X, given the block at screen centre and pixels per block. */

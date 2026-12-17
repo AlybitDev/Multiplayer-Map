@@ -4,8 +4,6 @@
   "dataDir": "./data",
   "passwordSha256": "REPLACE_WITH_SHA256_DIGEST_OF_YOUR_PASSWORD",
   "staleAfterMinutes": 360,
-  "rateLimitPerMinute": 600,
-  "trustProxy": false,
   "maxBodyBytes": 1048576,
   "tileCacheSize": 128,
   "regionCacheSize": 64,

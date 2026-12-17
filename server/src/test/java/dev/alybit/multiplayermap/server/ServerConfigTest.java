@@ -70,8 +70,6 @@ class ServerConfigTest {
                   "dataDir": "./from-file",
                   "passwordSha256": "%s",
                   "staleAfterMinutes": 30,
-                  "rateLimitPerMinute": 120,
-                  "trustProxy": true,
                   "tileCacheSize": 12,
                   "regionCacheSize": 8,
                   "threads": 2
@@ -80,19 +78,42 @@ class ServerConfigTest {
         Map<String, String> env = new HashMap<>();
         env.put("MPMAP_PORT", "2345");
         env.put("MPMAP_PASSWORD", "env-password");
-        env.put("MPMAP_TRUST_PROXY", "false");
         ServerConfig config = ServerConfig.load(file, "127.0.0.1", null, tempDir, env);
         assertEquals("127.0.0.1", config.host());
         assertEquals(2345, config.port());
         assertEquals(tempDir, config.dataDir());
         assertEquals(30, config.staleAfterMinutes());
-        assertEquals(120, config.rateLimitPerMinute());
-        assertFalse(config.trustProxy());
         assertEquals(12, config.tileCacheSize());
         assertEquals(8, config.regionCacheSize());
         assertEquals(2, config.threads());
         assertTrue(config.passwordWasPlaintext());
         assertArrayEquals(Hashing.sha256("env-password"), config.tokenHash());
+    }
+
+    @Test
+    void legacyRateLimitAndTrustProxySettingsAreIgnored() throws IOException {
+        Path file = tempDir.resolve("legacy-config.json");
+        Files.writeString(file, """
+                {
+                  "password": "legacy-password",
+                  "port": 1234,
+                  "rateLimitPerMinute": 0,
+                  "trustProxy": "not-a-boolean"
+                }
+                """);
+        ServerConfig fromFile = ServerConfig.load(file, null, null, null, Map.of());
+        assertEquals(1234, fromFile.port());
+        assertEquals(360, fromFile.staleAfterMinutes());
+        assertArrayEquals(Hashing.sha256("legacy-password"), fromFile.tokenHash());
+
+        Map<String, String> env = new HashMap<>();
+        env.put("MPMAP_PASSWORD", "env-legacy-password");
+        env.put("MPMAP_RATE_LIMIT_PER_MINUTE", "0");
+        env.put("MPMAP_TRUST_PROXY", "maybe");
+        ServerConfig fromEnv = ServerConfig.load(emptyConfig(), null, null, null, env);
+        assertEquals(8787, fromEnv.port());
+        assertEquals(360, fromEnv.staleAfterMinutes());
+        assertArrayEquals(Hashing.sha256("env-legacy-password"), fromEnv.tokenHash());
     }
 
     @Test
@@ -127,8 +148,6 @@ class ServerConfigTest {
         assertThrows(ConfigException.class, () -> ServerConfig.load(empty, null, null, null, Map.of("MPMAP_PASSWORD", "a".repeat(257))));
         assertThrows(ConfigException.class, () -> ServerConfig.load(empty, null, null, null,
                 Map.of("MPMAP_PASSWORD_SHA256", "not-hex")));
-        assertThrows(ConfigException.class, () -> ServerConfig.load(empty, null, null, null,
-                Map.of("MPMAP_PASSWORD", "x", "MPMAP_TRUST_PROXY", "maybe")));
         assertThrows(ConfigException.class, () -> ServerConfig.load(empty, null, null, null,
                 Map.of("MPMAP_PASSWORD", "x", "MPMAP_STALE_AFTER_MINUTES", "0")));
         assertThrows(ConfigException.class, () -> ServerConfig.load(empty, null, null, null,
@@ -180,16 +199,16 @@ class ServerConfigTest {
         assertThrows(ConfigException.class, () -> config(hash, 1024, 1, 1, 0));
         assertThrows(ConfigException.class, () -> config(hash, 1024, 1, 1, 65));
         assertThrows(ConfigException.class, () -> new ServerConfig("127.0.0.1", 8787, tempDir, hash, true,
-                0, 10, false, 1024, 1, 1, 1));
+                0, 1024, 1, 1, 1));
         assertThrows(ConfigException.class, () -> new ServerConfig("127.0.0.1", 65_536, tempDir, hash, true,
-                1, 10, false, 1024, 1, 1, 1));
+                1, 1024, 1, 1, 1));
         assertThrows(ConfigException.class, () -> new ServerConfig("127.0.0.1", 8787, tempDir, new byte[31], true,
-                1, 10, false, 1024, 1, 1, 1));
+                1, 1024, 1, 1, 1));
     }
 
     private ServerConfig config(byte[] hash, int maxBodyBytes, int tileCacheSize, int regionCacheSize, int threads) {
-        return new ServerConfig("127.0.0.1", 8787, tempDir, hash, true, 60, 600,
-                false, maxBodyBytes, tileCacheSize, regionCacheSize, threads);
+        return new ServerConfig("127.0.0.1", 8787, tempDir, hash, true, 60,
+                maxBodyBytes, tileCacheSize, regionCacheSize, threads);
     }
 
     @Test

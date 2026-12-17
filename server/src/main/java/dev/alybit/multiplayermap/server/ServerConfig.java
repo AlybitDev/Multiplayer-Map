@@ -24,8 +24,6 @@ public record ServerConfig(
         byte[] tokenHash,
         boolean passwordWasPlaintext,
         int staleAfterMinutes,
-        int rateLimitPerMinute,
-        boolean trustProxy,
         int maxBodyBytes,
         int tileCacheSize,
         int regionCacheSize,
@@ -49,9 +47,6 @@ public record ServerConfig(
         tokenHash = tokenHash.clone();
         if (staleAfterMinutes < 1) {
             throw new ConfigException("staleAfterMinutes must be at least 1");
-        }
-        if (rateLimitPerMinute < 1) {
-            throw new ConfigException("rateLimitPerMinute must be at least 1");
         }
         if (maxBodyBytes < 1024 || maxBodyBytes > 16 * 1024 * 1024) {
             throw new ConfigException("maxBodyBytes must be between 1024 and 16777216");
@@ -84,8 +79,6 @@ public record ServerConfig(
                 tokenHash,
                 passwordWasPlaintext,
                 staleAfterMinutes,
-                rateLimitPerMinute,
-                trustProxy,
                 maxBodyBytes,
                 tileCacheSize,
                 regionCacheSize,
@@ -162,8 +155,6 @@ public record ServerConfig(
                 tokenHash,
                 plaintext,
                 raw.staleAfterMinutes,
-                raw.rateLimitPerMinute,
-                raw.trustProxy,
                 raw.maxBodyBytes,
                 raw.tileCacheSize,
                 raw.regionCacheSize,
@@ -197,12 +188,6 @@ public record ServerConfig(
         }
         if (root.has("staleAfterMinutes")) {
             raw.staleAfterMinutes = requireInt(root, "staleAfterMinutes");
-        }
-        if (root.has("rateLimitPerMinute")) {
-            raw.rateLimitPerMinute = requireInt(root, "rateLimitPerMinute");
-        }
-        if (root.has("trustProxy")) {
-            raw.trustProxy = requireBoolean(root, "trustProxy");
         }
         if (root.has("maxBodyBytes")) {
             raw.maxBodyBytes = requireInt(root, "maxBodyBytes");
@@ -243,12 +228,6 @@ public record ServerConfig(
         if (env.containsKey("MPMAP_STALE_AFTER_MINUTES")) {
             raw.staleAfterMinutes = parseIntEnv(env, "MPMAP_STALE_AFTER_MINUTES");
         }
-        if (env.containsKey("MPMAP_RATE_LIMIT_PER_MINUTE")) {
-            raw.rateLimitPerMinute = parseIntEnv(env, "MPMAP_RATE_LIMIT_PER_MINUTE");
-        }
-        if (env.containsKey("MPMAP_TRUST_PROXY")) {
-            raw.trustProxy = parseBooleanEnv(env, "MPMAP_TRUST_PROXY");
-        }
         if (env.containsKey("MPMAP_TILE_CACHE_SIZE")) {
             raw.tileCacheSize = parseIntEnv(env, "MPMAP_TILE_CACHE_SIZE");
         }
@@ -276,31 +255,12 @@ public record ServerConfig(
         return node.asInt();
     }
 
-    private static boolean requireBoolean(JsonNode root, String field) {
-        JsonNode node = root.get(field);
-        if (!node.isBoolean()) {
-            throw new ConfigException("'" + field + "' must be true or false");
-        }
-        return node.asBoolean();
-    }
-
     private static int parseIntEnv(Map<String, String> env, String key) {
         try {
             return Integer.parseInt(env.get(key).trim());
         } catch (RuntimeException e) {
             throw new ConfigException(key + " must be an integer");
         }
-    }
-
-    private static boolean parseBooleanEnv(Map<String, String> env, String key) {
-        String value = env.get(key).trim();
-        if (value.equalsIgnoreCase("true")) {
-            return true;
-        }
-        if (value.equalsIgnoreCase("false")) {
-            return false;
-        }
-        throw new ConfigException(key + " must be true or false");
     }
 
     private static final class Raw {
@@ -310,8 +270,6 @@ public record ServerConfig(
         String password;
         String passwordSha256;
         int staleAfterMinutes = 360;
-        int rateLimitPerMinute = 600;
-        boolean trustProxy = false;
         int maxBodyBytes = Protocol.MAX_BODY_BYTES;
         int tileCacheSize = 128;
         int regionCacheSize = 64;
@@ -329,8 +287,6 @@ public record ServerConfig(
         return port == that.port
                 && passwordWasPlaintext == that.passwordWasPlaintext
                 && staleAfterMinutes == that.staleAfterMinutes
-                && rateLimitPerMinute == that.rateLimitPerMinute
-                && trustProxy == that.trustProxy
                 && maxBodyBytes == that.maxBodyBytes
                 && tileCacheSize == that.tileCacheSize
                 && regionCacheSize == that.regionCacheSize

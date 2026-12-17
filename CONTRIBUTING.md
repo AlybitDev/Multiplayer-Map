@@ -35,7 +35,7 @@ Requirements: JDK 25 and an internet connection for the first Gradle run. The Gr
 
 ## What reviewers (and CodeRabbit) look for
 
-- **Security:** validation, auth, rate limiting, bounded bodies, no secret leakage, no path traversal, safe DOM handling in the viewer.
+- **Security:** validation, auth, bounded bodies, no secret leakage, no path traversal, safe DOM handling in the viewer.
 - **Threading:** Minecraft APIs and textures only on the client thread; network work on executors; stale responses rejected by generation/session checks; resources released.
 - **Protocol compatibility:** `common/` stays dependency-free; wire changes bump `Protocol.VERSION` and update the server, mod, viewer and API docs together.
 - **Tests:** new behavior and error paths have automated coverage; tests are deterministic (no real network, no sleeps).

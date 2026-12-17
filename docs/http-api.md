@@ -13,8 +13,7 @@ Timestamps are server-clock epoch milliseconds. Client-supplied timestamps are n
 ## Authentication and limits
 
 - Every `/api/v1/*` endpoint requires `Authorization: Bearer <password>`. Missing/invalid tokens return `401` with `WWW-Authenticate: Bearer realm="multiplayer-map"`. Passwords are 1–256 printable ASCII characters (`0x21`–`0x7E`, no whitespace).
-- API requests are rate limited per client address (default 600/minute). Over the limit returns `429` with `Retry-After` seconds and `{ "ok": false, "error": "Too many requests" }`. `GET /healthz`, `/` and `/favicon.ico` are not rate limited.
-- If `trustProxy` is enabled on the server, the first value of `X-Forwarded-For` is used as the client address; otherwise the TCP peer address is used.
+- The server itself does not rate limit API requests. Add throttling at a reverse proxy or CDN if you need it, and always use a strong password.
 - Default request body cap: 1,048,576 bytes (configurable `maxBodyBytes`), enforced on `Content-Length`, on raw bytes read from the network **before** gzip decompression (including chunked bodies without `Content-Length`), and on decoded bytes **after** decompression. Larger bodies return `413`.
 - Maximum 128 chunks per ingest request; maximum 16 regions per freshness request.
 
@@ -27,10 +26,10 @@ Identifiers:
 
 ## `GET /healthz`
 
-Public liveness check, not rate limited.
+Public liveness check.
 
 ```json
-{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.1" }
+{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.2" }
 ```
 
 ## `GET /api/v1/info`
@@ -45,7 +44,7 @@ Returns server capabilities and the current stale-after setting. Useful for conn
   "tileSize": 256,
   "chunkPixelsPerSide": 16,
   "maxChunksPerUpload": 128,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "serverTime": 1797340817866
 }
 ```
@@ -188,7 +187,7 @@ curl --fail-with-body -H "Authorization: Bearer $MPMAP_PASSWORD" \
 
 ## `GET /api/v1/overview?world=<world>&dimension=<dimension>`
 
-Returns a downscaled RGBA PNG overview of the whole explored bounding box for a dimension (maximum axis 512 px, aspect ratio preserved). Used by the web viewer when zoomed far out or when Fit needs more detail tiles than the normal request budget allows. Returns `404` when the dimension has no stored chunks.
+Returns a downscaled RGBA PNG overview of the whole explored bounding box for a dimension (maximum axis 512 px, aspect ratio preserved). Used by the mod and the web viewer when zoomed far out or when Fit needs more detail tiles than the normal request budget allows. Returns `404` when the dimension has no stored chunks.
 
 Headers on `200`:
 
@@ -198,11 +197,11 @@ Headers on `200`:
 - `X-Map-Width`, `X-Map-Height`: overview pixel dimensions
 - `X-Map-Min-X`, `X-Map-Min-Z`, `X-Map-Max-X`, `X-Map-Max-Z`: block bounds used to position the image
 
-The `ETag` hash covers both the PNG bytes and these block bounds, so a `304` confirms image content and placement. The bounds headers are returned on both `200` and `304`; the viewer draws using the bounds returned with the overview image. Overviews are cached in memory, built from a coherent dimension snapshot, and invalidated when any chunk in the dimension is uploaded (including partial multi-region failures).
+The `ETag` hash covers both the PNG bytes and these block bounds, so a `304` confirms image content and placement. The bounds headers are returned on both `200` and `304`; the mod and viewer draw using the bounds returned with the overview image. Overviews are cached in memory, built from a coherent dimension snapshot, and invalidated when any chunk in the dimension is uploaded (including partial multi-region failures).
 
 ## Web viewer
 
-`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`, `overview`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out. The password input has no `name` attribute, so a native form submission cannot place the credential in a URL; requests have end-to-end deadlines including body reads, sign-out aborts them, and stale responses from older sessions/selections are ignored. When the current zoom is below the per-tile budget, the viewer draws the `/overview` image using the bounds returned with that image; zooming in switches to ordinary tiles. Fit can zoom out below the normal minimum scale for very large explored extents when showing the overview. The viewer refuses to send the bearer password over plain HTTP from a non-loopback origin; serve it over HTTPS (localhost works over HTTP). Requests honor `Retry-After` delays on HTTP 429, including for overview images, and manual Refresh keeps rate-limit deadlines while clearing transient backoff.
+`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`, `overview`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out. The password input has no `name` attribute, so a native form submission cannot place the credential in a URL; requests have end-to-end deadlines including body reads, sign-out aborts them, and stale responses from older sessions/selections are ignored. When the current zoom is below the per-tile budget, the viewer draws the `/overview` image using the bounds returned with that image; zooming in switches to ordinary tiles. Fit can zoom out below the normal minimum scale for very large explored extents when showing the overview. The viewer refuses to send the bearer password over plain HTTP from a non-loopback origin; serve it over HTTPS (localhost works over HTTP). Requests honor `Retry-After` delays on HTTP 429 responses (for example from a reverse proxy), including for overview images, and manual Refresh keeps retry deadlines while clearing transient backoff.
 
 ## Storage layout
 

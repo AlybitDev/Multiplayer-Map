@@ -127,13 +127,14 @@ public final class MinimapRenderer {
     }
 
     /**
-     * Minimap scale in pixels per block. The supported range is 0.5–2.0; both sub-unit steps
-     * (0.5 and 0.75) must remain effective rather than being clamped up to 1.0.
+     * Minimap scale in pixels per block. The supported range is
+     * {@link MapConfig#MINIMAP_ZOOM_MIN}–{@link MapConfig#MINIMAP_ZOOM_MAX}.
      */
     static double minimapPixelsPerBlock(double configuredZoom) {
         if (Double.isNaN(configuredZoom)) {
             return 1.0;
         }
-        return Math.max(0.5, Math.min(2.0, configuredZoom));
+        return Math.max(MapConfig.MINIMAP_ZOOM_MIN,
+                Math.min(MapConfig.MINIMAP_ZOOM_MAX, configuredZoom));
     }
 }

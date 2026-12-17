@@ -600,6 +600,7 @@ public final class ChunkSyncManager {
                         invalidated.add(new int[]{(int) (regionKey >> 32), (int) regionKey});
                     }
                     client.tiles().invalidateRegions(requestWorld, requestDimension, invalidated);
+                    client.overviews().invalidate(requestWorld, requestDimension);
                     uploadBatchLimit = nextUploadBatchLimit(uploadBatchLimit, sentBatch.size(), 200);
                     uploadFailures = 0;
                     uploadBackoffUntil = 0L;

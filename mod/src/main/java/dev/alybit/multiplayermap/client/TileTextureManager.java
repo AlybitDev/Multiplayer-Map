@@ -18,6 +18,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 
 /**
@@ -50,14 +51,19 @@ public final class TileTextureManager {
         void release(Identifier identifier);
     }
 
-    private static final class MinecraftTileFactory implements TileFactory {
-        private int textureCounter;
+    /** Shared across tile and overview factories so registrations can never collide. */
+    private static final AtomicInteger NEXT_TEXTURE_ID = new AtomicInteger();
 
+    static Identifier nextTextureId() {
+        return Identifier.fromNamespaceAndPath(MultiplayerMapClient.MOD_ID,
+                "tile/" + NEXT_TEXTURE_ID.incrementAndGet());
+    }
+
+    private static final class MinecraftTileFactory implements TileFactory {
         @Override
         public Identifier create(byte[] png) {
             TextureManager textureManager = Minecraft.getInstance().getTextureManager();
-            Identifier identifier = Identifier.fromNamespaceAndPath(
-                    MultiplayerMapClient.MOD_ID, "tile/" + (++textureCounter));
+            Identifier identifier = nextTextureId();
             try {
                 String base64 = Base64.getEncoder().encodeToString(png);
                 textureManager.registerProvider(identifier, new Base64TextureProvider2d(base64));
@@ -109,7 +115,12 @@ public final class TileTextureManager {
 
     public TileTextureManager(MapClient client) {
         this(client, client.executor(), task -> Minecraft.getInstance().execute(task),
-                System::currentTimeMillis, null, new MinecraftTileFactory());
+                System::currentTimeMillis, null, minecraftTextureFactory());
+    }
+
+    /** Shared GPU texture creation/release used by tile and overview texture caches. */
+    static TileFactory minecraftTextureFactory() {
+        return new MinecraftTileFactory();
     }
 
     TileTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,

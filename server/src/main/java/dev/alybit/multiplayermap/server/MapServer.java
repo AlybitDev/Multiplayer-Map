@@ -37,11 +37,10 @@ public final class MapServer implements AutoCloseable {
         this.tileService = new TileService(store, config.tileCacheSize());
         this.overviewService = new OverviewService(store, 16);
         AuthService auth = new AuthService(config.tokenHash());
-        RateLimiter rateLimiter = new RateLimiter(config.rateLimitPerMinute());
 
         this.httpServer = HttpServer.create(new InetSocketAddress(config.host(), config.port()), 128);
         this.httpServer.createContext("/", new MapHttpHandler(
-                config, store, tileService, overviewService, auth, rateLimiter, clock, version));
+                config, store, tileService, overviewService, auth, clock, version));
         AtomicInteger threadIndex = new AtomicInteger();
         this.executor = Executors.newFixedThreadPool(config.threads(), runnable -> {
             Thread thread = new Thread(runnable, "map-http-" + threadIndex.incrementAndGet());

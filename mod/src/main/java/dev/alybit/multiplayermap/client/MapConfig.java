@@ -35,13 +35,21 @@ public final class MapConfig {
     public boolean allowInsecureHttp = false;
     /** Optional advanced override; empty means derive from the Minecraft server address. */
     public String worldIdOverride = "";
+    /** Supported minimap zoom range in pixels per block. */
+    public static final double MINIMAP_ZOOM_MIN = 0.25;
+    public static final double MINIMAP_ZOOM_MAX = 4.0;
+    /** Supported minimap edge length range in GUI pixels. */
+    public static final int MINIMAP_SIZE_MIN = 64;
+    public static final int MINIMAP_SIZE_MAX = 512;
+
     public boolean uploadEnabled = true;
     public boolean minimapEnabled = true;
-    /** Minimap pixels per block, clamped to 0.5..2.0. */
+    /** Minimap pixels per block, clamped to 0.25..4.0. */
     public double minimapZoom = 1.0;
     /** Normalised top-left position: 0 = left/top, 1 = right/bottom. */
     public double minimapAnchorX = 1.0;
     public double minimapAnchorY = 0.0;
+    /** Minimap edge length in GUI pixels, clamped to 64..512. */
     public int minimapSize = 128;
     /** Maximum age before a visited region is uploaded again. */
     public int refreshIntervalMinutes = 360;
@@ -83,10 +91,10 @@ public final class MapConfig {
         if (!worldIdOverride.isEmpty() && !Validation.isValidWorldId(worldIdOverride)) {
             worldIdOverride = sanitizeWorldId(worldIdOverride, "");
         }
-        minimapZoom = clamp(minimapZoom, 0.5, 2.0, 1.0);
+        minimapZoom = clamp(minimapZoom, MINIMAP_ZOOM_MIN, MINIMAP_ZOOM_MAX, 1.0);
         minimapAnchorX = clamp(minimapAnchorX, 0.0, 1.0, 1.0);
         minimapAnchorY = clamp(minimapAnchorY, 0.0, 1.0, 0.0);
-        minimapSize = (int) Math.round(clamp(minimapSize, 64, 256, 128));
+        minimapSize = (int) Math.round(clamp(minimapSize, MINIMAP_SIZE_MIN, MINIMAP_SIZE_MAX, 128));
         refreshIntervalMinutes = (int) Math.round(clamp(refreshIntervalMinutes, 1, 10_080, 360));
         rescanIntervalSeconds = (int) Math.round(clamp(rescanIntervalSeconds, 30, 86_400, 300));
     }
