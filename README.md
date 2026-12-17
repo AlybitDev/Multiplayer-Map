@@ -54,8 +54,8 @@ The map server is published on `127.0.0.1:8787` (override with `MPMAP_HOST_PORT`
 
 ```bash
 ./gradlew :server:fatJar
-# server/build/libs/multiplayer-map-server-0.1.0-all.jar
-MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.0-all.jar \
+# server/build/libs/multiplayer-map-server-0.1.1-all.jar
+MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.1-all.jar \
   --data-dir ./data
 ```
 
@@ -66,7 +66,7 @@ printf '%s' 'a-long-random-password' | sha256sum
 cp server/config.example.json server/config.json
 # Edit server/config.json and replace passwordSha256 with the 64-char digest printed above.
 # The example ships with a deliberately invalid placeholder, so the server refuses to start until you set it.
-java -jar server/build/libs/multiplayer-map-server-0.1.0-all.jar --config server/config.json
+java -jar server/build/libs/multiplayer-map-server-0.1.1-all.jar --config server/config.json
 ```
 
 > **Put the server behind HTTPS before exposing it to the internet.** The server itself speaks HTTP; use a reverse proxy such as Caddy:
@@ -87,10 +87,10 @@ Build it (or download the jar from a release / CI artifact):
 
 ```bash
 ./gradlew :mod:build
-# mod/build/libs/multiplayer-map-mod-0.1.0.jar
+# mod/build/libs/multiplayer-map-mod-0.1.1.jar
 ```
 
-Put `multiplayer-map-mod-0.1.0.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
+Put `multiplayer-map-mod-0.1.1.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
 
 ### 3. Configure the client
 
@@ -227,14 +227,14 @@ Requirements: JDK 25. The Gradle wrapper downloads Gradle 9.9 and dependencies.
 ```bash
 ./gradlew build          # compile everything + run all tests + build mod and server jars
 ./gradlew test           # tests only (common, server, mod)
-./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.0-all.jar
+./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.1-all.jar
 ./gradlew :mod:runClient # Minecraft 26.4 dev client with the mod
 ```
 
 Outputs:
 
-- `mod/build/libs/multiplayer-map-mod-0.1.0.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
-- `server/build/libs/multiplayer-map-server-0.1.0-all.jar` — runnable server with dependencies and bundled web viewer
+- `mod/build/libs/multiplayer-map-mod-0.1.1.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
+- `server/build/libs/multiplayer-map-server-0.1.1-all.jar` — runnable server with dependencies and bundled web viewer
 - `server/build/install/multiplayer-map-server/` — application distribution via `./gradlew :server:installDist`
 
 Docker image build: `docker build -t multiplayer-map-server:local .` (the Docker build excludes the Fabric module, so it only compiles `common` and `server`).
@@ -269,7 +269,7 @@ All changes go through pull requests — `main` is protected, CI must pass, and 
 
 ## Releases
 
-Pushing a tag like `v0.1.0` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
+Pushing a tag like `v0.1.1` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
 
 ## License
 

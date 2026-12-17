@@ -39,6 +39,7 @@ class MapApiClientTest {
     private String redirectTargetUrl;
     private final AtomicInteger redirectTargetHits = new AtomicInteger();
     private final AtomicInteger pagedWorldRequests = new AtomicInteger();
+    private final AtomicInteger legacyWorldRequests = new AtomicInteger();
     private CountDownLatch stalledBodyRelease = new CountDownLatch(1);
     private CountDownLatch slowHeadersSent = new CountDownLatch(1);
     private final AtomicReference<String> lastAuth = new AtomicReference<>();
@@ -120,6 +121,21 @@ class MapApiClientTest {
         } else if (path.startsWith("/badworldsfield/")) {
             mode = "badworldsfield";
             path = path.substring("/badworldsfield".length());
+        } else if (path.startsWith("/badworldspartial/")) {
+            mode = "badworldspartial";
+            path = path.substring("/badworldspartial".length());
+        } else if (path.startsWith("/badworldsoffsetonly/")) {
+            mode = "badworldsoffsetonly";
+            path = path.substring("/badworldsoffsetonly".length());
+        } else if (path.startsWith("/legacyworlds/")) {
+            mode = "legacyworlds";
+            path = path.substring("/legacyworlds".length());
+        } else if (path.startsWith("/oversizedpage/")) {
+            mode = "oversizedpage";
+            path = path.substring("/oversizedpage".length());
+        } else if (path.startsWith("/fullpage/")) {
+            mode = "fullpage";
+            path = path.substring("/fullpage".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -185,6 +201,58 @@ class MapApiClientTest {
                 respond(exchange, 200, "application/json",
                         "{\"ok\":true,\"serverTime\":1,\"total\":1,\"offset\":0,\"worlds\":["
                                 + "{\"world\":\"w\",\"dimensions\":[{\"dimension\":\"minecraft:overworld\",\"regions\":1,\"lastUpdatedAt\":1}]}]}");
+                return;
+            }
+            case "badworldspartial" -> {
+                respond(exchange, 200, "application/json",
+                        "{\"ok\":true,\"serverTime\":1,\"total\":1,\"worlds\":[]}");
+                return;
+            }
+            case "badworldsoffsetonly" -> {
+                respond(exchange, 200, "application/json",
+                        "{\"ok\":true,\"serverTime\":1,\"offset\":0,\"worlds\":[]}");
+                return;
+            }
+            case "oversizedpage", "fullpage" -> {
+                if (!path.equals("/api/v1/worlds")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                int count = mode.equals("oversizedpage") ? 65 : 64;
+                StringBuilder json = new StringBuilder("{\"ok\":true,\"serverTime\":4242,\"total\":")
+                        .append(count).append(",\"offset\":0,\"worlds\":[");
+                for (int i = 0; i < count; i++) {
+                    if (i > 0) {
+                        json.append(',');
+                    }
+                    json.append("{\"world\":\"page-").append(i).append("\",\"dimensions\":[]}");
+                }
+                json.append("]}");
+                respond(exchange, 200, "application/json", json.toString());
+                return;
+            }
+            case "legacyworlds" -> {
+                if (!path.equals("/api/v1/worlds")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                legacyWorldRequests.incrementAndGet();
+                StringBuilder json = new StringBuilder("{\"ok\":true,\"serverTime\":9999,\"worlds\":[");
+                for (int i = 0; i < 70; i++) {
+                    if (i > 0) {
+                        json.append(',');
+                    }
+                    json.append("{\"world\":\"legacy-").append(i).append("\",\"dimensions\":");
+                    if (i == 0) {
+                        json.append("[{\"dimension\":\"minecraft:overworld\",\"chunks\":5,"
+                                + "\"regions\":1,\"lastUpdatedAt\":1234}]");
+                    } else {
+                        json.append("[]");
+                    }
+                    json.append('}');
+                }
+                json.append("]}");
+                respond(exchange, 200, "application/json", json.toString());
                 return;
             }
             case "big-exact", "big-over" -> {
@@ -410,8 +478,39 @@ class MapApiClientTest {
     }
 
     @Test
+    void worldsAcceptsLegacyUnpaginatedCatalog() {
+        MapApiClient client = new MapApiClient(config(base + "/legacyworlds"));
+        MapApiClient.WorldsResult result = client.worlds();
+        assertEquals(9999, result.serverTime());
+        assertEquals(70, result.total());
+        assertEquals(70, result.worlds().size());
+        MapApiClient.WorldSummary first = result.worlds().get(0);
+        assertEquals("legacy-0", first.world());
+        assertEquals(1, first.dimensions().size());
+        assertEquals("minecraft:overworld", first.dimensions().get(0).dimension());
+        assertEquals(1, legacyWorldRequests.get(),
+                "a response without total/offset is the complete catalog and must not be paged again");
+        assertEquals("legacy-69", result.worlds().get(69).world());
+    }
+
+    @Test
+    void worldsRejectsOversizedPaginatedPageButAcceptsAFullPage() {
+        MapApiClient valid = new MapApiClient(config(base + "/fullpage"));
+        MapApiClient.WorldsResult result = valid.worlds();
+        assertEquals(4242, result.serverTime());
+        assertEquals(64, result.total());
+        assertEquals(64, result.worlds().size());
+        assertEquals("page-63", result.worlds().get(63).world());
+
+        MapApiClient oversized = new MapApiClient(config(base + "/oversizedpage"));
+        MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, oversized::worlds);
+        assertTrue(error.getMessage().contains("Invalid response"), error.getMessage());
+    }
+
+    @Test
     void worldsRejectsMalformedEntriesAndPreservesHttpStatus() {
-        for (String prefix : new String[]{"/badworldsworld", "/badworldsdim", "/badworldsfield"}) {
+        for (String prefix : new String[]{"/badworldsworld", "/badworldsdim", "/badworldsfield",
+                "/badworldspartial", "/badworldsoffsetonly"}) {
             MapApiClient malformed = new MapApiClient(config(base + prefix));
             MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, malformed::worlds);
             assertTrue(error.getMessage().contains("Invalid response"), error.getMessage());

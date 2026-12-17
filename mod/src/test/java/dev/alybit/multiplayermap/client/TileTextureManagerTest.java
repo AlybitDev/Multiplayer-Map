@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -202,6 +203,96 @@ class TileTextureManagerTest {
         assertSame(original, tiles.textureFor(key, 1_015_500L));
         assertEquals(1, factory.created);
         assertTrue(factory.released.isEmpty());
+    }
+
+    @Test
+    void invalidatedTileStaysVisibleUntilReplacementLoads() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        List<String> sentEtags = new ArrayList<>();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> {
+                    sentEtags.add(etag);
+                    int call = calls.getAndIncrement();
+                    return new MapApiClient.TileResult(200, validPng, "\"etag-" + (call + 1) + "\"");
+                }, factory);
+
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 2, 3);
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runAll();
+        Identifier original = tiles.textureFor(key, 1_000_000L);
+        assertNotNull(original);
+        assertEquals(1, factory.created);
+
+        // A region upload acknowledgment marks the tile stale; the old texture remains visible
+        // while the new copy is fetched instead of blanking the minimap.
+        tiles.invalidateRegions("w", "d:dim", List.of(new int[]{2, 3}));
+        assertSame(original, tiles.textureFor(key, 1_000_010L));
+        assertEquals(1, work.pending());
+        assertEquals(0, factory.released.size(), "old texture is kept until the replacement arrives");
+
+        work.runAll();
+        Identifier replacement = tiles.textureFor(key, 1_000_020L);
+        assertNotNull(replacement);
+        assertNotSame(original, replacement);
+        assertEquals(2, factory.created);
+        assertEquals(1, factory.released.size());
+        assertEquals(original, factory.released.get(0));
+        assertEquals(2, calls.get());
+        assertEquals(Arrays.asList(null, "\"etag-1\""), sentEtags);
+    }
+
+    @Test
+    void invalidatingWhileTileFetchIsInFlightRefreshesOnceMore() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        List<String> sentEtags = new ArrayList<>();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> {
+                    sentEtags.add(etag);
+                    int call = calls.getAndIncrement();
+                    return new MapApiClient.TileResult(200, validPng, "\"etag-" + (call + 1) + "\"");
+                }, factory);
+
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 4, 5);
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        assertTrue(work.pending() == 1);
+        tiles.invalidateRegions("w", "d:dim", List.of(new int[]{4, 5}));
+
+        work.runAll();
+        Identifier first = tiles.textureFor(key, 1_000_010L);
+        assertNotNull(first);
+        assertEquals(1, factory.created);
+        assertEquals(1, work.pending(), "the in-flight result may predate the upload, so fetch once more");
+        assertSame(first, tiles.textureFor(key, 1_000_010L));
+
+        work.runAll();
+        Identifier refreshed = tiles.textureFor(key, 1_000_020L);
+        assertEquals(0, work.pending(), "the follow-up refresh must not queue a third fetch");
+        assertNotSame(first, refreshed);
+        assertEquals(2, calls.get());
+        assertEquals(2, factory.created);
+        assertEquals(1, factory.released.size());
+        assertEquals(Arrays.asList(null, "\"etag-1\""), sentEtags);
+    }
+
+    @Test
+    void invalidatingUnknownRegionDoesNotCreateCacheEntries() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, () -> 1_000_000L,
+                (key, etag) -> new MapApiClient.TileResult(200, validPng, "\"etag\""), factory);
+
+        tiles.invalidateRegions("w", "d:dim", List.of(new int[]{9, 9}));
+        assertEquals(0, tiles.cachedEntryCount());
+        assertEquals(0, work.pending());
     }
 
     @Test

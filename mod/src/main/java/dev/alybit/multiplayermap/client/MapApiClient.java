@@ -87,7 +87,7 @@ public final class MapApiClient {
     public record WorldsResult(long serverTime, int total, List<WorldSummary> worlds) {
     }
 
-    private record WorldsPage(long serverTime, int total, int offset, List<WorldSummary> worlds) {
+    private record WorldsPage(long serverTime, int total, int offset, List<WorldSummary> worlds, boolean legacy) {
     }
 
     public record UploadChunk(int x, int z, byte[] pixels) {
@@ -348,6 +348,11 @@ public final class MapApiClient {
             WorldsPage page = parseWorldsPage(result, offset);
             serverTime = page.serverTime();
             total = page.total();
+            if (page.legacy()) {
+                // Pre-pagination servers ignore limit/offset and return the complete catalog
+                // without total/offset. Accept it as a single complete response.
+                return new WorldsResult(serverTime, total, page.worlds());
+            }
             all.addAll(page.worlds());
             if (all.size() >= total) {
                 return new WorldsResult(serverTime, total, all);
@@ -364,27 +369,45 @@ public final class MapApiClient {
         try {
             JsonObject root = parseObject(result);
             long serverTime = requireLong(root, "serverTime");
+            boolean hasTotal = root.has("total");
+            boolean hasOffset = root.has("offset");
+            if (hasTotal != hasOffset) {
+                throw new JsonParseException("Incomplete world page metadata");
+            }
+            if (!hasTotal) {
+                // Older servers returned the full unpaginated world catalog (possibly larger
+                // than one page) without total/offset fields.
+                if (requestedOffset != 0) {
+                    throw new JsonParseException("Unpaged world catalog after a paginated page");
+                }
+                List<WorldSummary> worlds = parseWorldSummaries(requireArray(root, "worlds"), -1);
+                return new WorldsPage(serverTime, worlds.size(), 0, worlds, true);
+            }
             int total = requireInt(root, "total");
             int offset = requireInt(root, "offset");
             if (total < 0 || offset != requestedOffset) {
                 throw new JsonParseException("Inconsistent world page metadata");
             }
-            JsonArray worldsArray = requireArray(root, "worlds");
-            if (worldsArray.size() > WORLDS_PAGE_SIZE) {
-                throw new JsonParseException("World page exceeds the requested size");
-            }
-            List<WorldSummary> worlds = new ArrayList<>();
-            for (JsonElement element : worldsArray) {
-                if (!element.isJsonObject()) {
-                    throw new JsonParseException("World entry is not an object");
-                }
-                JsonObject object = element.getAsJsonObject();
-                worlds.add(new WorldSummary(requireString(object, "world"), parseDimensions(object)));
-            }
-            return new WorldsPage(serverTime, total, offset, worlds);
+            List<WorldSummary> worlds = parseWorldSummaries(requireArray(root, "worlds"), WORLDS_PAGE_SIZE);
+            return new WorldsPage(serverTime, total, offset, worlds, false);
         } catch (RuntimeException e) {
             throw invalidResponse(result, e);
         }
+    }
+
+    private static List<WorldSummary> parseWorldSummaries(JsonArray worldsArray, int maxEntries) {
+        if (maxEntries >= 0 && worldsArray.size() > maxEntries) {
+            throw new JsonParseException("World page exceeds the requested size");
+        }
+        List<WorldSummary> worlds = new ArrayList<>();
+        for (JsonElement element : worldsArray) {
+            if (!element.isJsonObject()) {
+                throw new JsonParseException("World entry is not an object");
+            }
+            JsonObject object = element.getAsJsonObject();
+            worlds.add(new WorldSummary(requireString(object, "world"), parseDimensions(object)));
+        }
+        return worlds;
     }
 
     private static List<MetaDimension> parseDimensions(JsonObject owner) {

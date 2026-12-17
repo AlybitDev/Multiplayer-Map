@@ -88,6 +88,7 @@ public final class TileTextureManager {
         Identifier textureId;
         String etag;
         boolean inFlight;
+        boolean refreshRequested;
         long lastUsed;
         long lastVerified;
         long nextAttemptAt;
@@ -161,16 +162,32 @@ public final class TileTextureManager {
         for (Entry entry : entries.values()) {
             entry.lastVerified = 0L;
             entry.nextAttemptAt = 0L;
+            if (entry.inFlight) {
+                entry.refreshRequested = true;
+            }
         }
     }
 
-    /** Drops tiles for regions that just received new chunk data. Client thread only. */
+    /**
+     * Marks tiles for regions that just received new chunk data as stale. Existing textures
+     * stay visible (and are returned by {@link #textureFor}) while a fresh copy is fetched;
+     * the replacement swaps in atomically when the response arrives. This avoids blanking the
+     * minimap/visible region every time newly explored chunks are uploaded.
+     * Client thread only.
+     */
     public void invalidateRegions(String world, String dimension, Collection<int[]> regions) {
         for (int[] region : regions) {
             TileKey key = new TileKey(world, dimension, region[0], region[1]);
-            Entry entry = entries.remove(key);
-            if (entry != null) {
-                release(entry);
+            Entry entry = entries.get(key);
+            if (entry == null) {
+                continue;
+            }
+            entry.lastVerified = 0L;
+            entry.nextAttemptAt = 0L;
+            if (entry.inFlight) {
+                // The in-flight response may predate the upload acknowledgment: fetch once more
+                // after it lands, keeping whatever texture is visible in the meantime.
+                entry.refreshRequested = true;
             }
         }
     }
@@ -238,7 +255,7 @@ public final class TileTextureManager {
                 if (result.etag() != null) {
                     entry.etag = result.etag();
                 }
-                entry.lastVerified = now;
+                entry.lastVerified = entry.refreshRequested ? 0L : now;
                 entry.nextAttemptAt = 0L;
                 entry.failures = 0;
                 client.clearError();
@@ -246,6 +263,7 @@ public final class TileTextureManager {
                 entry.etag = null;
                 entry.nextAttemptAt = 0L;
             }
+            entry.refreshRequested = false;
             return;
         }
 
@@ -267,9 +285,10 @@ public final class TileTextureManager {
         entry.textureId = identifier;
         entry.etag = result.etag();
         entry.state = State.LOADED;
-        entry.lastVerified = now;
+        entry.lastVerified = entry.refreshRequested ? 0L : now;
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
+        entry.refreshRequested = false;
         if (old != null) {
             textures.release(old);
         }
@@ -283,6 +302,7 @@ public final class TileTextureManager {
         }
         long now = clock.getAsLong();
         entry.inFlight = false;
+        entry.refreshRequested = false;
         entry.failures++;
         int status = cause instanceof MapApiClient.ApiException apiException ? apiException.statusCode() : 0;
         entry.nextAttemptAt = now + (status == 401 || status == 429
