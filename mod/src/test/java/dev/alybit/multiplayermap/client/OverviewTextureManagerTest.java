@@ -126,6 +126,20 @@ class OverviewTextureManagerTest {
         assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_015_500L).textureId());
         assertEquals(2, calls.get());
         assertEquals(Arrays.asList(null, "\"etag-1\""), sentEtags);
+
+        // The 304 advanced lastVerified, so nothing queues before the next 15-second deadline.
+        assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_030_499L).textureId());
+        assertEquals(0, work.pending(), "no fetch before the next revalidation deadline");
+        OverviewTextureManager.OverviewTexture third = overviews.textureFor("w", "d:dim", 1_030_500L);
+        assertSame(first.textureId(), third.textureId());
+        assertEquals(1, work.pending(), "exactly one fetch at the next revalidation deadline");
+        clock.set(1_030_500L);
+        work.runAll();
+        assertEquals(3, calls.get());
+        assertEquals(Arrays.asList(null, "\"etag-1\"", "\"etag-2\""), sentEtags);
+        assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_030_500L).textureId());
+        assertEquals(1, factory.created, "304 revalidation must not create a texture");
+        assertEquals(0, factory.released.size(), "304 revalidation must not release a texture");
     }
 
     @Test

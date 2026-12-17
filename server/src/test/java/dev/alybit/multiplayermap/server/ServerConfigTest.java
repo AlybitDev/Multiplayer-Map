@@ -96,16 +96,24 @@ class ServerConfigTest {
         Files.writeString(file, """
                 {
                   "password": "legacy-password",
-                  "rateLimitPerMinute": 1,
-                  "trustProxy": true
+                  "port": 1234,
+                  "rateLimitPerMinute": 0,
+                  "trustProxy": "not-a-boolean"
                 }
                 """);
+        ServerConfig fromFile = ServerConfig.load(file, null, null, null, Map.of());
+        assertEquals(1234, fromFile.port());
+        assertEquals(360, fromFile.staleAfterMinutes());
+        assertArrayEquals(Hashing.sha256("legacy-password"), fromFile.tokenHash());
+
         Map<String, String> env = new HashMap<>();
-        env.put("MPMAP_RATE_LIMIT_PER_MINUTE", "1");
-        env.put("MPMAP_TRUST_PROXY", "true");
-        ServerConfig config = ServerConfig.load(file, null, null, null, env);
-        assertArrayEquals(Hashing.sha256("legacy-password"), config.tokenHash());
-        assertEquals(360, config.staleAfterMinutes());
+        env.put("MPMAP_PASSWORD", "env-legacy-password");
+        env.put("MPMAP_RATE_LIMIT_PER_MINUTE", "0");
+        env.put("MPMAP_TRUST_PROXY", "maybe");
+        ServerConfig fromEnv = ServerConfig.load(emptyConfig(), null, null, null, env);
+        assertEquals(8787, fromEnv.port());
+        assertEquals(360, fromEnv.staleAfterMinutes());
+        assertArrayEquals(Hashing.sha256("env-legacy-password"), fromEnv.tokenHash());
     }
 
     @Test

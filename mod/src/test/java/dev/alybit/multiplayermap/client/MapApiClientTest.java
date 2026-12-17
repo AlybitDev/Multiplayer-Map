@@ -48,6 +48,7 @@ class MapApiClientTest {
     private final AtomicReference<String> lastIngestEncoding = new AtomicReference<>();
     private final AtomicReference<String> lastRawQuery = new AtomicReference<>();
     private final AtomicReference<String> lastIfNoneMatch = new AtomicReference<>();
+    private String overviewInvalidKind = "";
 
     @BeforeEach
     void startStub() throws IOException {
@@ -155,6 +156,12 @@ class MapApiClientTest {
         } else if (path.startsWith("/overviewextreme/")) {
             mode = "overviewextreme";
             path = path.substring("/overviewextreme".length());
+        } else if (path.startsWith("/overviewinvalid/")) {
+            mode = "overviewinvalid";
+            String rest = path.substring("/overviewinvalid/".length());
+            int slash = rest.indexOf('/');
+            overviewInvalidKind = slash >= 0 ? rest.substring(0, slash) : rest;
+            path = slash >= 0 ? rest.substring(slash) : "/";
         }
         switch (mode) {
             case "err401" -> {
@@ -306,6 +313,35 @@ class MapApiClientTest {
                 boolean badType = mode.equals("overviewbadtype");
                 exchange.getResponseHeaders().set("Content-Type", badType ? "text/plain" : "image/png");
                 byte[] bytes = "overview-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            case "overviewinvalid" -> {
+                if (!path.equals("/api/v1/overview")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                exchange.getResponseHeaders().set("X-Map-Width", "512");
+                exchange.getResponseHeaders().set("X-Map-Height", "91");
+                exchange.getResponseHeaders().set("X-Map-Min-X", "-1120");
+                exchange.getResponseHeaders().set("X-Map-Min-Z", "-1280");
+                exchange.getResponseHeaders().set("X-Map-Max-X", "10272");
+                exchange.getResponseHeaders().set("X-Map-Max-Z", "752");
+                switch (overviewInvalidKind) {
+                    case "width0" -> exchange.getResponseHeaders().set("X-Map-Width", "0");
+                    case "width513" -> exchange.getResponseHeaders().set("X-Map-Width", "513");
+                    case "height0" -> exchange.getResponseHeaders().set("X-Map-Height", "0");
+                    case "height513" -> exchange.getResponseHeaders().set("X-Map-Height", "513");
+                    case "xmin" -> exchange.getResponseHeaders().set("X-Map-Min-X", "-30000001");
+                    case "xmax" -> exchange.getResponseHeaders().set("X-Map-Max-X", "30000017");
+                    case "zmin" -> exchange.getResponseHeaders().set("X-Map-Min-Z", "-30000001");
+                    case "zmax" -> exchange.getResponseHeaders().set("X-Map-Max-Z", "30000017");
+                    default -> throw new IllegalStateException("Unknown overview invalid kind: " + overviewInvalidKind);
+                }
+                byte[] bytes = "overview-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "image/png");
                 exchange.sendResponseHeaders(200, bytes.length);
                 exchange.getResponseBody().write(bytes);
                 exchange.close();
@@ -531,6 +567,17 @@ class MapApiClientTest {
                     () -> client.fetchOverview("w", "d:dim", null));
             assertTrue(error.getMessage().contains("overview") || error.getMessage().contains("Invalid response"),
                     error.getMessage());
+        }
+    }
+
+    @Test
+    void overviewRejectsOutOfRangeDimensionsAndBounds() {
+        for (String variant : new String[]{"width0", "width513", "height0", "height513",
+                "xmin", "xmax", "zmin", "zmax"}) {
+            MapApiClient client = new MapApiClient(config(base + "/overviewinvalid/" + variant));
+            MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class,
+                    () -> client.fetchOverview("w", "d:dim", null), variant);
+            assertTrue(error.getMessage().contains("Invalid response"), variant + ": " + error.getMessage());
         }
     }
 

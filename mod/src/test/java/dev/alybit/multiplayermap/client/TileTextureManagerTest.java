@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -203,6 +204,15 @@ class TileTextureManagerTest {
         assertSame(original, tiles.textureFor(key, 1_015_500L));
         assertEquals(1, factory.created);
         assertTrue(factory.released.isEmpty());
+    }
+
+    @Test
+    void productionTextureIdentifiersAreUniqueAcrossTileAndOverviewCaches() {
+        Identifier first = TileTextureManager.nextTextureId();
+        Identifier second = TileTextureManager.nextTextureId();
+        assertNotEquals(first, second, "tile and overview factories must never allocate the same slot");
+        assertEquals("multiplayermap", first.getNamespace());
+        assertTrue(first.getPath().startsWith("tile/"));
     }
 
     @Test

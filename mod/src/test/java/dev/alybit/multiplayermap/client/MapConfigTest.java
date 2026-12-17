@@ -72,6 +72,34 @@ class MapConfigTest {
     }
 
     @Test
+    void minimapRangesPreserveTheirLimitsAndClampOutsideValues() {
+        MapConfig config = new MapConfig();
+        config.minimapZoom = 0.25;
+        config.minimapSize = 64;
+        config.sanitize();
+        assertEquals(0.25, config.minimapZoom);
+        assertEquals(64, config.minimapSize);
+
+        config.minimapZoom = 0.1;
+        config.minimapSize = 63;
+        config.sanitize();
+        assertEquals(0.25, config.minimapZoom);
+        assertEquals(64, config.minimapSize);
+
+        config.minimapZoom = 4.0;
+        config.minimapSize = 512;
+        config.sanitize();
+        assertEquals(4.0, config.minimapZoom);
+        assertEquals(512, config.minimapSize);
+
+        config.minimapZoom = 4.1;
+        config.minimapSize = 513;
+        config.sanitize();
+        assertEquals(4.0, config.minimapZoom);
+        assertEquals(512, config.minimapSize);
+    }
+
+    @Test
     void worldIdSanitizationProducesValidIds() {
         assertEquals("play.example.org_25565", MapConfig.sanitizeWorldId("Play.Example.org:25565", "fallback"));
         assertEquals("my_server", MapConfig.sanitizeWorldId("  My Server!  ", "fallback"));
