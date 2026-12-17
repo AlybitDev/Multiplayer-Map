@@ -26,7 +26,8 @@ import java.util.function.LongSupplier;
  */
 public final class TileTextureManager {
     private static final Logger LOGGER = LoggerFactory.getLogger("multiplayermap");
-    private static final int MAX_ENTRIES = 160;
+    /** Large enough for a fullscreen map at minimum zoom on typical displays. */
+    private static final int MAX_ENTRIES = 320;
     private static final long REVALIDATE_MILLIS = 15_000L;
     private static final long ERROR_RETRY_BASE_MILLIS = 3_000L;
     private static final long ERROR_RETRY_MAX_MILLIS = 60_000L;
@@ -132,7 +133,7 @@ public final class TileTextureManager {
             // Admit only when the cache has room (or an older settled entry can be evicted). If
             // every slot is busy with an in-flight request, defer this key to a later frame instead
             // of creating an entry that eviction could immediately drop or bypassing the limit.
-            if (!ensureAdmissionSlot()) {
+            if (!ensureAdmissionSlot(nowMillis)) {
                 return null;
             }
             entry = new Entry(key);
@@ -298,23 +299,29 @@ public final class TileTextureManager {
         return Math.min(ERROR_RETRY_MAX_MILLIS, ERROR_RETRY_BASE_MILLIS << shift);
     }
 
-    private boolean ensureAdmissionSlot() {
+    private boolean ensureAdmissionSlot(long nowMillis) {
         if (entries.size() < MAX_ENTRIES) {
             return true;
         }
-        evictUntil(MAX_ENTRIES - 1);
+        // Never evict entries already touched in this frame: MapScreen/MinimapRenderer may still
+        // blit their textures later in the same pass. Excess keys wait for a later frame instead
+        // of thrashing the cache.
+        evictUntil(MAX_ENTRIES - 1, nowMillis);
         return entries.size() < MAX_ENTRIES;
     }
 
     private void evictIfNeeded() {
-        evictUntil(MAX_ENTRIES);
+        evictUntil(MAX_ENTRIES, Long.MAX_VALUE);
     }
 
-    private void evictUntil(int targetSize) {
+    private void evictUntil(int targetSize, long protectedFrom) {
         while (entries.size() > targetSize) {
             Entry victim = null;
             for (Entry candidate : entries.values()) {
                 if (candidate.inFlight) {
+                    continue;
+                }
+                if (candidate.lastUsed >= protectedFrom) {
                     continue;
                 }
                 if (victim == null || candidate.lastUsed < victim.lastUsed) {

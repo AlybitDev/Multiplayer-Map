@@ -10,6 +10,7 @@ import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -131,6 +132,26 @@ class TileServiceTest {
         store.applyUpdates("w", "d:dim", List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff336699))), 2L);
         tiles.invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(0, 0)));
         assertEquals(1, tiles.getTile("w", "d:dim", 0, 0).chunkCount());
+    }
+
+    @Test
+    void unrelatedInvalidationDoesNotRestartTheBuild() throws Exception {
+        RegionStore store = new RegionStore(tempDir.resolve("unrelated-data"), 8);
+        store.applyUpdates("w", "d:dim",
+                List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff112233))), 1L);
+        AtomicInteger builds = new AtomicInteger();
+        TileService[] holder = new TileService[1];
+        holder[0] = new TileService(store, 8, () -> {
+            if (builds.incrementAndGet() == 1) {
+                holder[0].invalidate("w", "d:dim", List.of(new RegionStore.RegionKey(5, 5)));
+            }
+        });
+
+        TileService.Tile tile = holder[0].getTile("w", "d:dim", 0, 0);
+        assertEquals(1, builds.get());
+        TileService.Tile cached = holder[0].getTile("w", "d:dim", 0, 0);
+        assertEquals(tile.etag(), cached.etag());
+        assertEquals(1, builds.get(), "an unrelated region invalidation must not rebuild or restart this tile");
     }
 
     @Test

@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -29,8 +30,12 @@ public final class TileService {
     private final int maxEntries;
     private final Map<TileKey, Tile> cache;
     private final Runnable afterBuildHook;
-    /** Bumped on every invalidation while holding {@link #cache}; prevents caching pre-upload builds. */
-    private long generation;
+    /** Per-tile revisions bumped when that exact region is invalidated during an in-flight build. */
+    private final Map<TileKey, Long> invalidationVersions = new HashMap<>();
+    /** Number of builds currently running per key, so revision entries stay bounded. */
+    private final Map<TileKey, Integer> activeBuilds = new HashMap<>();
+    /** Bumped by {@link #clearCache()}; invalidates every in-flight build. */
+    private long cacheEpoch;
 
     public TileService(RegionStore store, int cacheSize) {
         this(store, cacheSize, () -> {
@@ -58,20 +63,34 @@ public final class TileService {
     public Tile getTile(String world, String dimension, int rx, int rz) {
         TileKey key = new TileKey(world, dimension, rx, rz);
         while (true) {
-            long buildGeneration;
+            long buildVersion;
+            long buildEpoch;
             synchronized (cache) {
                 Tile cached = cache.get(key);
                 if (cached != null) {
                     return cached;
                 }
-                buildGeneration = generation;
+                buildVersion = invalidationVersions.getOrDefault(key, 0L);
+                buildEpoch = cacheEpoch;
+                activeBuilds.merge(key, 1, Integer::sum);
             }
-            Tile built = buildTile(world, dimension, rx, rz);
-            afterBuildHook.run();
+            Tile built;
+            try {
+                built = buildTile(world, dimension, rx, rz);
+                afterBuildHook.run();
+            } catch (RuntimeException | Error e) {
+                synchronized (cache) {
+                    finishBuildLocked(key);
+                }
+                throw e;
+            }
             synchronized (cache) {
-                if (generation != buildGeneration) {
-                    // An upload invalidated this region while we were building. The built tile
-                    // may contain pixels from before that upload, so rebuild instead of caching it.
+                boolean stillCurrent = cacheEpoch == buildEpoch
+                        && invalidationVersions.getOrDefault(key, 0L) == buildVersion;
+                finishBuildLocked(key);
+                if (!stillCurrent) {
+                    // This exact region was invalidated while we were building (or the whole cache
+                    // was cleared). The built tile may contain pre-upload pixels, so rebuild.
                     continue;
                 }
                 Tile existing = cache.get(key);
@@ -84,19 +103,35 @@ public final class TileService {
         }
     }
 
+    private void finishBuildLocked(TileKey key) {
+        Integer count = activeBuilds.get(key);
+        if (count == null) {
+            return;
+        }
+        if (count <= 1) {
+            activeBuilds.remove(key);
+            invalidationVersions.remove(key);
+        } else {
+            activeBuilds.put(key, count - 1);
+        }
+    }
+
     /** Drops cached tiles after chunks in those regions changed. */
     public void invalidate(String world, String dimension, Collection<RegionStore.RegionKey> regions) {
         synchronized (cache) {
-            generation++;
             for (RegionStore.RegionKey region : regions) {
-                cache.remove(new TileKey(world, dimension, region.rx(), region.rz()));
+                TileKey key = new TileKey(world, dimension, region.rx(), region.rz());
+                cache.remove(key);
+                if (activeBuilds.containsKey(key)) {
+                    invalidationVersions.merge(key, 1L, Long::sum);
+                }
             }
         }
     }
 
     public void clearCache() {
         synchronized (cache) {
-            generation++;
+            cacheEpoch++;
             cache.clear();
         }
     }

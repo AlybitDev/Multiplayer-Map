@@ -30,7 +30,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.zip.GZIPInputStream;
+import java.util.zip.CRC32;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
 
 /**
  * HTTP API for the shared map. All /api/v1 endpoints except /healthz require a bearer
@@ -194,11 +196,7 @@ final class MapHttpHandler implements HttpHandler {
     }
 
     private void handleIngest(HttpExchange exchange) throws IOException {
-        String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
-        String mediaType = contentType == null ? "" : contentType.split(";", 2)[0].trim();
-        if (!mediaType.equalsIgnoreCase("application/json")) {
-            throw new HttpException(415, "Content-Type must be application/json", Map.of());
-        }
+        requireJsonContentType(exchange);
         byte[] body = readBoundedBody(exchange);
         JsonNode root;
         try {
@@ -378,17 +376,23 @@ final class MapHttpHandler implements HttpHandler {
         if (overview == null) {
             throw new HttpException(404, "No map data for this world and dimension", Map.of());
         }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("ETag", overview.etag());
+        headers.put("Cache-Control", "no-cache");
+        headers.put("X-Map-Width", Integer.toString(overview.width()));
+        headers.put("X-Map-Height", Integer.toString(overview.height()));
+        headers.put("X-Map-Min-X", Long.toString(overview.minBlockX()));
+        headers.put("X-Map-Min-Z", Long.toString(overview.minBlockZ()));
+        headers.put("X-Map-Max-X", Long.toString(overview.maxBlockX()));
+        headers.put("X-Map-Max-Z", Long.toString(overview.maxBlockZ()));
         if (TileService.etagMatches(exchange.getRequestHeaders().getFirst("If-None-Match"), overview.etag())) {
-            exchange.getResponseHeaders().set("ETag", overview.etag());
-            exchange.getResponseHeaders().set("Cache-Control", "no-cache");
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+                exchange.getResponseHeaders().set(header.getKey(), header.getValue());
+            }
             exchange.sendResponseHeaders(304, -1);
             return;
         }
-        sendBytes(exchange, 200, "image/png", overview.png(), Map.of(
-                "ETag", overview.etag(),
-                "Cache-Control", "no-cache",
-                "X-Map-Width", Integer.toString(overview.width()),
-                "X-Map-Height", Integer.toString(overview.height())));
+        sendBytes(exchange, 200, "image/png", overview.png(), headers);
     }
 
     private void handleWorlds(HttpExchange exchange) throws IOException {
@@ -454,6 +458,31 @@ final class MapHttpHandler implements HttpHandler {
         sendJson(exchange, 200, response, Map.of());
     }
 
+    private static void requireJsonContentType(HttpExchange exchange) {
+        String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+        if (contentType == null) {
+            throw new HttpException(415, "Content-Type must be application/json", Map.of());
+        }
+        String[] parts = contentType.split(";", -1);
+        if (!parts[0].trim().equalsIgnoreCase("application/json")) {
+            throw new HttpException(415, "Content-Type must be application/json", Map.of());
+        }
+        String charset = null;
+        for (int i = 1; i < parts.length; i++) {
+            String parameter = parts[i].trim();
+            int eq = parameter.indexOf('=');
+            if (eq <= 0) {
+                throw new HttpException(415, "Content-Type must be application/json with an optional charset parameter", Map.of());
+            }
+            String name = parameter.substring(0, eq).trim();
+            String value = parameter.substring(eq + 1).trim();
+            if (!name.equalsIgnoreCase("charset") || value.isEmpty() || charset != null) {
+                throw new HttpException(415, "Content-Type must be application/json with an optional charset parameter", Map.of());
+            }
+            charset = value;
+        }
+    }
+
     private byte[] readBoundedBody(HttpExchange exchange) throws IOException {
         long contentLength = parseContentLength(exchange);
         int limit = config.maxBodyBytes();
@@ -466,35 +495,130 @@ final class MapHttpHandler implements HttpHandler {
             throw new HttpException(415, "Unsupported Content-Encoding", Map.of());
         }
 
-        // Count raw bytes too: compressed bodies without a Content-Length (chunked uploads) must
-        // not be able to stream unlimited gzip headers or empty members into a worker thread.
-        InputStream raw = new LimitedRawBodyStream(exchange.getRequestBody(), limit);
-        InputStream input;
-        try {
-            input = gzip ? new GZIPInputStream(raw) : raw;
+        // Read the complete HTTP body through the raw limiter first. Compressed bodies without a
+        // Content-Length (chunked uploads) must not be able to stream unlimited gzip headers or
+        // empty members into a worker thread, and a decoder must not accept a valid member while
+        // leaving unchecked bytes behind it.
+        byte[] rawBytes;
+        try (InputStream raw = new LimitedRawBodyStream(exchange.getRequestBody(), limit)) {
+            rawBytes = raw.readAllBytes();
         } catch (RawBodyLimitExceededException e) {
             throw new HttpException(413, "Request body too large", Map.of());
-        } catch (java.util.zip.ZipException | java.io.EOFException e) {
-            throw new HttpException(400, "Invalid gzip body", Map.of());
         }
-        try (input) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(contentLength > 0 ? (int) Math.min(contentLength, 65536) : 8192);
-            byte[] buffer = new byte[8192];
-            int total = 0;
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                total += read;
-                if (total > limit) {
-                    throw new HttpException(413, "Request body too large", Map.of());
-                }
-                out.write(buffer, 0, read);
+        if (!gzip) {
+            return rawBytes;
+        }
+        return gunzipStrict(rawBytes, limit);
+    }
+
+    /**
+     * Decompresses every concatenated gzip member and rejects trailing garbage, truncation,
+     * checksum mismatches and decoded bodies over {@code limit}. The raw input has already been
+     * bounded by {@link LimitedRawBodyStream}.
+     */
+    private static byte[] gunzipStrict(byte[] raw, int limit) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
+        int pos = 0;
+        int members = 0;
+        byte[] buffer = new byte[8192];
+        while (pos < raw.length) {
+            members++;
+            if (raw.length - pos < 10) {
+                throw invalidGzip();
             }
-            return out.toByteArray();
-        } catch (RawBodyLimitExceededException e) {
-            throw new HttpException(413, "Request body too large", Map.of());
-        } catch (java.util.zip.ZipException | java.io.EOFException e) {
-            throw new HttpException(400, "Invalid gzip body", Map.of());
+            int id1 = raw[pos] & 0xff;
+            int id2 = raw[pos + 1] & 0xff;
+            int method = raw[pos + 2] & 0xff;
+            int flags = raw[pos + 3] & 0xff;
+            if (id1 != 0x1f || id2 != 0x8b || method != 8 || (flags & 0xe0) != 0) {
+                throw invalidGzip();
+            }
+            pos += 10;
+            if ((flags & 0x04) != 0) { // FEXTRA
+                if (raw.length - pos < 2) {
+                    throw invalidGzip();
+                }
+                int extraLength = (raw[pos] & 0xff) | ((raw[pos + 1] & 0xff) << 8);
+                pos += 2;
+                if (raw.length - pos < extraLength) {
+                    throw invalidGzip();
+                }
+                pos += extraLength;
+            }
+            if ((flags & 0x08) != 0) { // FNAME
+                pos = skipZeroTerminated(raw, pos);
+            }
+            if ((flags & 0x10) != 0) { // FCOMMENT
+                pos = skipZeroTerminated(raw, pos);
+            }
+            if ((flags & 0x02) != 0) { // FHCRC
+                if (raw.length - pos < 2) {
+                    throw invalidGzip();
+                }
+                pos += 2;
+            }
+
+            Inflater inflater = new Inflater(true);
+            CRC32 crc = new CRC32();
+            long memberSize = 0;
+            try {
+                inflater.setInput(raw, pos, raw.length - pos);
+                while (!inflater.finished()) {
+                    int produced;
+                    try {
+                        produced = inflater.inflate(buffer);
+                    } catch (DataFormatException e) {
+                        throw invalidGzip();
+                    }
+                    if (produced > 0) {
+                        memberSize += produced;
+                        if (memberSize > limit || out.size() + (long) produced > limit) {
+                            throw new HttpException(413, "Request body too large", Map.of());
+                        }
+                        out.write(buffer, 0, produced);
+                        crc.update(buffer, 0, produced);
+                    } else if (!inflater.finished()) {
+                        throw invalidGzip();
+                    }
+                }
+                pos += (raw.length - pos) - inflater.getRemaining();
+            } finally {
+                inflater.end();
+            }
+            if (raw.length - pos < 8) {
+                throw invalidGzip();
+            }
+            long expectedCrc = readUnsignedIntLittleEndian(raw, pos);
+            long expectedSize = readUnsignedIntLittleEndian(raw, pos + 4);
+            pos += 8;
+            if (crc.getValue() != expectedCrc || (memberSize & 0xffffffffL) != expectedSize) {
+                throw invalidGzip();
+            }
         }
+        if (members == 0) {
+            throw invalidGzip();
+        }
+        return out.toByteArray();
+    }
+
+    private static int skipZeroTerminated(byte[] data, int start) {
+        for (int i = start; i < data.length; i++) {
+            if (data[i] == 0) {
+                return i + 1;
+            }
+        }
+        throw invalidGzip();
+    }
+
+    private static long readUnsignedIntLittleEndian(byte[] data, int offset) {
+        return (data[offset] & 0xffL)
+                | ((data[offset + 1] & 0xffL) << 8)
+                | ((data[offset + 2] & 0xffL) << 16)
+                | ((data[offset + 3] & 0xffL) << 24);
+    }
+
+    private static HttpException invalidGzip() {
+        return new HttpException(400, "Invalid gzip body", Map.of());
     }
 
     /** Signals that the raw (possibly compressed) request stream exceeded the configured limit. */

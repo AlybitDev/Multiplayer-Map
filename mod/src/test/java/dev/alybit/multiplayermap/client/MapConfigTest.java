@@ -12,6 +12,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,6 +30,7 @@ class MapConfigTest {
         assertEquals(128, config.minimapSize);
         assertEquals(360, config.refreshIntervalMinutes);
         assertFalse(config.hasCredentials());
+        assertFalse(config.allowInsecureHttp);
         config.password = "secret";
         assertTrue(config.hasCredentials());
     }
@@ -89,11 +91,35 @@ class MapConfigTest {
     }
 
     @Test
+    void derivedWorldIdsAreStableAndCollisionResistant() {
+        String server = MapConfig.derivedWorldId("play.example.org:25565",
+                "server|play.example.org:25565", "minecraft-server");
+        assertEquals(server, MapConfig.derivedWorldId("play.example.org:25565",
+                "server|play.example.org:25565", "minecraft-server"));
+        assertTrue(Validation.isValidWorldId(server));
+        assertTrue(server.length() <= 64);
+        assertTrue(server.startsWith("play.example.org_25565-"));
+
+        // Same display name for independent players' singleplayer saves must not merge.
+        String playerOne = MapConfig.derivedWorldId("New World", "singleplayer|uuid-1|New World", "singleplayer-world");
+        String playerTwo = MapConfig.derivedWorldId("New World", "singleplayer|uuid-2|New World", "singleplayer-world");
+        assertNotEquals(playerOne, playerTwo);
+
+        // Long sources that sanitize/truncate to the same prefix still get distinct IDs.
+        String longOne = "a".repeat(70) + "1";
+        String longTwo = "a".repeat(70) + "2";
+        assertNotEquals(
+                MapConfig.derivedWorldId(longOne, longOne, "world"),
+                MapConfig.derivedWorldId(longTwo, longTwo, "world"));
+    }
+
+    @Test
     void loadAndSaveRoundTrip() {
         Path file = tempDir.resolve("config").resolve("multiplayermap.json");
         MapConfig config = new MapConfig();
         config.serverUrl = "https://map.example.com";
         config.password = "s3cret!";
+        config.allowInsecureHttp = true;
         config.worldIdOverride = "custom-world";
         config.uploadEnabled = false;
         config.minimapEnabled = false;
@@ -109,6 +135,7 @@ class MapConfigTest {
         MapConfig loaded = MapConfig.load(file);
         assertEquals(config.serverUrl, loaded.serverUrl);
         assertEquals(config.password, loaded.password);
+        assertEquals(config.allowInsecureHttp, loaded.allowInsecureHttp);
         assertEquals(config.worldIdOverride, loaded.worldIdOverride);
         assertEquals(config.uploadEnabled, loaded.uploadEnabled);
         assertEquals(config.minimapEnabled, loaded.minimapEnabled);

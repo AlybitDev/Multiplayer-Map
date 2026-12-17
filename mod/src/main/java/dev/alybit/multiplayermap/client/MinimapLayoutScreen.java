@@ -220,8 +220,8 @@ public final class MinimapLayoutScreen extends Screen {
         if (minecraft.player != null) {
             // Scale the pixels-per-block factor by the same frame scale so the preview shows the
             // same terrain coverage as the HUD minimap at this size.
-            MinimapRenderer.render(graphics, mapClient, minecraft.player, px, py, previewSize,
-                    mapClient.config().minimapZoom * scale, false);
+            MinimapRenderer.renderScaled(graphics, mapClient, minecraft.player, px, py, previewSize,
+                    MinimapRenderer.previewPixelsPerBlock(mapClient.config().minimapZoom, scale), false);
         }
         if (dragging) {
             graphics.outline(px - 3, py - 3, previewSize + 6, previewSize + 6, 0xFFFFD866);

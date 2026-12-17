@@ -60,7 +60,7 @@ public final class MapApiClient {
                              int maxChunksPerUpload, String version, long serverTime) {
     }
 
-    public record IngestResult(int accepted, long staleAfterSeconds, long serverTime) {
+    public record IngestResult(int accepted, long staleAfterSeconds, long serverTime, boolean bodyReadable) {
     }
 
     public record TileResult(int status, byte[] png, String etag) {
@@ -123,6 +123,11 @@ public final class MapApiClient {
         if (uri.getHost() == null || uri.getHost().isBlank()) {
             throw new IllegalArgumentException("Map server URL must include a valid host.");
         }
+        if (scheme.equalsIgnoreCase("http") && !isLoopbackHost(uri.getHost()) && !config.allowInsecureHttp) {
+            throw new IllegalArgumentException(
+                    "Map server URL must use https:// for non-localhost hosts (plain http:// would expose the shared password). "
+                            + "For a trusted private network you can set allowInsecureHttp=true.");
+        }
         if (uri.getUserInfo() != null) {
             throw new IllegalArgumentException("Map server URL must not contain a username or password.");
         }
@@ -144,6 +149,40 @@ public final class MapApiClient {
                 .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
+    }
+
+    static boolean isLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String normalized = host.toLowerCase(java.util.Locale.ROOT);
+        if (normalized.startsWith("[") && normalized.endsWith("]")) {
+            normalized = normalized.substring(1, normalized.length() - 1);
+        }
+        if (normalized.equals("localhost") || normalized.endsWith(".localhost") || normalized.equals("::1")) {
+            return true;
+        }
+        if (!normalized.startsWith("127.")) {
+            return false;
+        }
+        String[] parts = normalized.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < part.length(); i++) {
+                if (part.charAt(i) < '0' || part.charAt(i) > '9') {
+                    return false;
+                }
+            }
+            if (Integer.parseInt(part) > 255) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Base URL with trailing slash, safe for display in status messages. */
@@ -227,14 +266,25 @@ public final class MapApiClient {
         root.add("chunks", array);
         byte[] body = gson.toJson(root).getBytes(StandardCharsets.UTF_8);
         HttpResult result = send("POST", Protocol.PATH_INGEST, null, body, true, null, MAX_JSON_RESPONSE_BYTES);
+        if (result.bodyError() != null) {
+            // The server commits an ingest before sending 200 headers, so a readable 2xx status
+            // means the batch was delivered even if the optional response body was lost.
+            return new IngestResult(chunks.size(), 0L, 0L, false);
+        }
         try {
             JsonObject response = parseObject(result);
             return new IngestResult(
                     requireInt(response, "accepted"),
                     requireLong(response, "staleAfterSeconds"),
-                    requireLong(response, "serverTime"));
+                    requireLong(response, "serverTime"),
+                    true);
         } catch (RuntimeException e) {
-            throw invalidResponse(result, e);
+            if (e instanceof ApiException) {
+                throw e;
+            }
+            // Same as above: a 2xx response whose body cannot be parsed still means the upload
+            // was committed; report it as delivered with unknown timing metadata.
+            return new IngestResult(chunks.size(), 0L, 0L, false);
         }
     }
 
@@ -245,6 +295,9 @@ public final class MapApiClient {
         if (result.status() == 304) {
             String etag = result.etag() != null ? result.etag() : ifNoneMatch;
             return new TileResult(304, null, etag);
+        }
+        if (result.bodyError() != null) {
+            throw new ApiException(result.bodyError(), 0);
         }
         String contentType = result.contentType();
         if (contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).startsWith("image/png")) {
@@ -279,7 +332,7 @@ public final class MapApiClient {
         }
     }
 
-    private record HttpResult(int status, byte[] body, String etag, String contentType) {
+    private record HttpResult(int status, byte[] body, String etag, String contentType, String bodyError) {
     }
 
     private HttpResult send(String method, String path, String query, byte[] body, boolean gzip,
@@ -363,27 +416,27 @@ public final class MapApiClient {
                 }
             }
         }
+        String etag = response.headers().firstValue("ETag").orElse(null);
+        String contentType = response.headers().firstValue("Content-Type").orElse(null);
         if (bodyFailed) {
             if (status >= 400) {
                 // Preserve the HTTP error (for example 429) even when its optional body cannot be read.
                 throw new ApiException(describeError(status, null), status);
             }
-            if (bodyTooLarge) {
-                throw new ApiException("Map server response is too large.", 0);
-            }
-            throw new ApiException(bodyTimedOut
+            String bodyError = bodyTooLarge
+                    ? "Map server response is too large."
+                    : bodyTimedOut
                     ? "Map server response timed out."
-                    : "Connection to map server failed while reading response.", 0);
+                    : "Connection to map server failed while reading response.";
+            // A 2xx status below 400 means the server accepted the request; callers decide
+            // whether the missing body is fatal (strict reads) or non-fatal (ingest delivery).
+            return new HttpResult(status, null, etag, contentType, bodyError);
         }
 
         if (status >= 400) {
             throw new ApiException(describeError(status, responseBody), status);
         }
-        return new HttpResult(
-                status,
-                responseBody,
-                response.headers().firstValue("ETag").orElse(null),
-                response.headers().firstValue("Content-Type").orElse(null));
+        return new HttpResult(status, responseBody, etag, contentType, null);
     }
 
     private static void closeQuietly(InputStream stream) {
@@ -477,6 +530,12 @@ public final class MapApiClient {
     }
 
     private static JsonObject parseObject(HttpResult result) {
+        if (result.bodyError() != null) {
+            throw new ApiException(result.bodyError(), 0);
+        }
+        if (result.body() == null) {
+            throw new ApiException("Map server returned an empty response.", result.status());
+        }
         JsonElement element = JsonParser.parseString(new String(result.body(), StandardCharsets.UTF_8));
         if (!element.isJsonObject()) {
             throw new JsonParseException("Response is not a JSON object");

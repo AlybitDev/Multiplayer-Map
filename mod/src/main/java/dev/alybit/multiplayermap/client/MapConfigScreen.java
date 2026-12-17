@@ -31,6 +31,7 @@ public final class MapConfigScreen extends Screen {
     private Button minimapButton;
     private Button zoomButton;
     private Button testButton;
+    private Button insecureButton;
 
     private int layoutLeft;
     private int layoutWidth;
@@ -113,11 +114,19 @@ public final class MapConfigScreen extends Screen {
                 .tooltip(Component.literal("Minimap zoom level; the world map has its own zoom"))
                 .build());
 
+        int halfRow = (layoutWidth - 6) / 2;
         testButton = addRenderableWidget(Button.builder(Component.literal(testing ? "Testing..." : "Test Connection"), button -> testConnection())
-                .bounds(layoutLeft, layoutTop + 148, Math.min(140, layoutWidth), 20)
+                .bounds(layoutLeft, layoutTop + 148, halfRow, 20)
                 .tooltip(Component.literal("Check the URL and password above without saving"))
                 .build());
         testButton.active = !testing;
+        insecureButton = addRenderableWidget(Button.builder(Component.literal(insecureHttpLabel()), button -> {
+                    working.allowInsecureHttp = !working.allowInsecureHttp;
+                    button.setMessage(Component.literal(insecureHttpLabel()));
+                })
+                .bounds(layoutLeft + halfRow + 6, layoutTop + 148, layoutWidth - halfRow - 6, 20)
+                .tooltip(Component.literal("Allow plain HTTP to non-localhost servers (not recommended; sends the password unencrypted)"))
+                .build());
 
         int half = (layoutWidth - 6) / 2;
         addRenderableWidget(Button.builder(Component.literal("Save"), button -> save())
@@ -140,6 +149,10 @@ public final class MapConfigScreen extends Screen {
 
     private String zoomLabel() {
         return "Zoom " + formatZoom(working.minimapZoom) + "x";
+    }
+
+    private String insecureHttpLabel() {
+        return "Insecure HTTP: " + (working.allowInsecureHttp ? "ALLOW" : "BLOCK");
     }
 
     private static String formatZoom(double zoom) {

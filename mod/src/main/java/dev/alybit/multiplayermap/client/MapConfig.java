@@ -2,6 +2,7 @@ package dev.alybit.multiplayermap.client;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import dev.alybit.multiplayermap.common.Hashing;
 import dev.alybit.multiplayermap.common.Validation;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
@@ -30,6 +31,8 @@ public final class MapConfig {
     public String serverUrl = "http://localhost:8787";
     /** Shared map-server password. Stored locally in plain text; never commit this file. */
     public String password = "";
+    /** Allow sending the bearer password over plain HTTP to a non-loopback host. */
+    public boolean allowInsecureHttp = false;
     /** Optional advanced override; empty means derive from the Minecraft server address. */
     public String worldIdOverride = "";
     public boolean uploadEnabled = true;
@@ -56,6 +59,7 @@ public final class MapConfig {
         MapConfig copy = new MapConfig();
         copy.serverUrl = serverUrl;
         copy.password = password;
+        copy.allowInsecureHttp = allowInsecureHttp;
         copy.worldIdOverride = worldIdOverride;
         copy.uploadEnabled = uploadEnabled;
         copy.minimapEnabled = minimapEnabled;
@@ -139,6 +143,26 @@ public final class MapConfig {
             result = result.substring(0, 64);
         }
         return Validation.isValidWorldId(result) ? result : fallback;
+    }
+
+    /**
+     * Derives a stable, collision-resistant map world ID: a readable sanitized prefix plus a
+     * hash of the full identity. This prevents distinct servers, singleplayer saves or names
+     * that sanitize/truncate to the same prefix from merging into one shared map.
+     */
+    public static String derivedWorldId(String readableSource, String identityKey, String fallback) {
+        String readable = sanitizeWorldId(readableSource, fallback);
+        if (readable.length() > 40) {
+            readable = readable.substring(0, 40);
+            int end = readable.length();
+            while (end > 0 && "._-".indexOf(readable.charAt(end - 1)) >= 0) {
+                end--;
+            }
+            readable = end > 0 ? readable.substring(0, end) : fallback;
+        }
+        String hash = Hashing.sha256Hex(identityKey == null ? "" : identityKey).substring(0, 16);
+        String derived = readable + "-" + hash;
+        return Validation.isValidWorldId(derived) ? derived : fallback;
     }
 
     public static MapConfig load(Path path) {

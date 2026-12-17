@@ -349,6 +349,12 @@ class MapServerIntegrationTest {
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
         assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json-invalid; charset=utf-8", null,
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; profile=other", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=utf-8; profile=other", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
         // Charset parameters are allowed after the exact media type.
         assertEquals(400, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=utf-8", null,
                 "{not json".getBytes(StandardCharsets.UTF_8)).statusCode());
@@ -421,20 +427,53 @@ class MapServerIntegrationTest {
         HttpResponse<byte[]> accepted = postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", compressed);
         assertEquals(200, accepted.statusCode());
         assertEquals(1, json(accepted).get("accepted").asInt());
+
+        // A valid gzip member followed by trailing garbage must not be accepted as complete.
+        byte[] withTrailingGarbage = new byte[compressed.length + 7];
+        System.arraycopy(compressed, 0, withTrailingGarbage, 0, compressed.length);
+        System.arraycopy("garbage".getBytes(StandardCharsets.UTF_8), 0, withTrailingGarbage, compressed.length, 7);
+        HttpResponse<byte[]> trailing = postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", withTrailingGarbage);
+        assertEquals(400, trailing.statusCode());
+
+        // An empty first gzip member followed by the valid upload member remains valid.
+        byte[] emptyMember = gzip(new byte[0]);
+        byte[] concatenated = new byte[emptyMember.length + compressed.length];
+        System.arraycopy(emptyMember, 0, concatenated, 0, emptyMember.length);
+        System.arraycopy(compressed, 0, concatenated, emptyMember.length, compressed.length);
+        HttpResponse<byte[]> twoMembers = postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", concatenated);
+        assertEquals(200, twoMembers.statusCode());
+        assertEquals(1, json(twoMembers).get("accepted").asInt());
     }
 
     @Test
-    void invalidTokenFormatsAreRejected() throws Exception {
-        for (String token : new String[]{"has space", "a".repeat(257), "tab\ttoken", "tilde~ok"}) {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(base + Protocol.PATH_INFO))
-                    .header("Authorization", "Bearer " + token).GET().build();
-            HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-            if (token.equals("tilde~ok")) {
-                // Printable ASCII without whitespace is accepted (just not the configured password here).
-                assertEquals(401, response.statusCode());
-            } else {
+    void invalidTokenFormatsAreRejectedEvenWhenDigestMatches() throws Exception {
+        String[] malformed = {"has space", "a".repeat(257), "tab\ttoken"};
+        for (int i = 0; i < malformed.length; i++) {
+            String token = malformed[i];
+            ServerConfig configWithMatchingDigest = new ServerConfig(
+                    "127.0.0.1", 0, tempDir.resolve("token-format-" + i), Hashing.sha256(token), true,
+                    60, 1000, false, 4096, 16, 8, 2);
+            try (MapServer tokenServer = new MapServer(configWithMatchingDigest, clock)) {
+                tokenServer.start();
+                String tokenBase = "http://127.0.0.1:" + tokenServer.port();
+                HttpResponse<byte[]> response = http.send(HttpRequest.newBuilder(URI.create(tokenBase + Protocol.PATH_INFO))
+                        .header("Authorization", "Bearer " + token).GET().build(),
+                        HttpResponse.BodyHandlers.ofByteArray());
                 assertEquals(401, response.statusCode(), "token format should be rejected: " + token.length());
             }
+        }
+        // A matching printable token is accepted and proves the digest setup works for the control.
+        String printable = "tilde~ok";
+        ServerConfig printableConfig = new ServerConfig(
+                "127.0.0.1", 0, tempDir.resolve("token-format-control"), Hashing.sha256(printable), true,
+                60, 1000, false, 4096, 16, 8, 2);
+        try (MapServer printableServer = new MapServer(printableConfig, clock)) {
+            printableServer.start();
+            String printableBase = "http://127.0.0.1:" + printableServer.port();
+            HttpResponse<byte[]> ok = http.send(HttpRequest.newBuilder(URI.create(printableBase + Protocol.PATH_INFO))
+                    .header("Authorization", "Bearer " + printable).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, ok.statusCode());
         }
         // Even with the right character format, the wrong password is unauthorized.
         HttpRequest request = HttpRequest.newBuilder(URI.create(base + Protocol.PATH_INFO))
@@ -509,6 +548,10 @@ class MapServerIntegrationTest {
         assertEquals(200, response.statusCode());
         assertEquals("image/png", response.headers().firstValue("Content-Type").orElse(""));
         assertEquals("512", response.headers().firstValue("X-Map-Width").orElse(""));
+        assertEquals("0", response.headers().firstValue("X-Map-Min-X").orElse(""));
+        assertEquals("272", response.headers().firstValue("X-Map-Max-X").orElse(""));
+        assertEquals("0", response.headers().firstValue("X-Map-Min-Z").orElse(""));
+        assertEquals("16", response.headers().firstValue("X-Map-Max-Z").orElse(""));
         String etag = response.headers().firstValue("ETag").orElse("");
         BufferedImage overview = ImageIO.read(new ByteArrayInputStream(response.body()));
         assertEquals(512, overview.getWidth());
@@ -527,6 +570,8 @@ class MapServerIntegrationTest {
         HttpResponse<byte[]> notModified = http.send(conditional, HttpResponse.BodyHandlers.ofByteArray());
         assertEquals(304, notModified.statusCode());
         assertEquals(etag, notModified.headers().firstValue("ETag").orElse(""));
+        assertEquals("0", notModified.headers().firstValue("X-Map-Min-X").orElse(""));
+        assertEquals("272", notModified.headers().firstValue("X-Map-Max-X").orElse(""));
 
         // Uploading a new colour invalidates the overview and changes the ETag.
         assertEquals(200, upload(uploadBody(world, dim, 16, 0, blue), false).statusCode());

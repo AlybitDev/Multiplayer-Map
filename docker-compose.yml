@@ -10,7 +10,9 @@ services:
       # Set to "true" only when a reverse proxy overwrites X-Forwarded-For for every request.
       MPMAP_TRUST_PROXY: "false"
     ports:
-      - "8787:8787"
+      # Loopback-only by default: terminate TLS in a reverse proxy before sharing the service
+      # (see README). Change the host address only when another layer restricts direct access.
+      - "127.0.0.1:${MPMAP_HOST_PORT:-8787}:8787"
     volumes:
       - map-data:/data
 

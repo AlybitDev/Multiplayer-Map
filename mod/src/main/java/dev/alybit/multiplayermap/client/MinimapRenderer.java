@@ -27,6 +27,25 @@ public final class MinimapRenderer {
 
     public static void render(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
                               int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
+        renderInternal(graphics, mapClient, player, x, y, size, minimapPixelsPerBlock(pixelsPerBlock), drawCoords);
+    }
+
+    /**
+     * Renders with an already-scaled pixels-per-block value (layout preview). The configuration
+     * clamp must have been applied before the preview frame scaling, and is not repeated here.
+     */
+    static void renderScaled(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
+                             int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
+        renderInternal(graphics, mapClient, player, x, y, size, pixelsPerBlock, drawCoords);
+    }
+
+    /** Pixels per block for the layout preview: configured zoom clamped, then frame-scaled. */
+    static double previewPixelsPerBlock(double configuredZoom, double frameScale) {
+        return minimapPixelsPerBlock(configuredZoom) * frameScale;
+    }
+
+    private static void renderInternal(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
+                                       int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
         if (player == null) {
             return;
         }
@@ -43,7 +62,7 @@ public final class MinimapRenderer {
         String world = mapClient.currentWorldKey();
         String dimension = mapClient.currentDimensionKey();
         if (mapClient.isConfigured() && !world.isEmpty() && !dimension.isEmpty()) {
-            double blocksX = minimapPixelsPerBlock(pixelsPerBlock);
+            double blocksX = pixelsPerBlock;
             double halfBlocks = (size / 2.0) / blocksX;
             double playerX = player.getX();
             double playerZ = player.getZ();

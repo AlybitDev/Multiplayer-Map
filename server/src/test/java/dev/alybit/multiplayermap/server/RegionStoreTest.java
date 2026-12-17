@@ -100,6 +100,18 @@ class RegionStoreTest {
     }
 
     @Test
+    void missingDimensionStatsReturnEmptyWithoutBlockingLaterData() {
+        RegionStore store = new RegionStore(tempDir.resolve("missing-dimension-data"), 8);
+        assertEquals(RegionStore.DimStats.EMPTY, store.statsFor("w", "d:missing"));
+        store.applyUpdates("w", "d:missing",
+                List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff00ff00))), 5L);
+        RegionStore.DimStats stats = store.statsFor("w", "d:missing");
+        assertEquals(1, stats.chunks());
+        assertEquals(1, stats.regions());
+        assertEquals(5L, stats.lastUpdatedAt());
+    }
+
+    @Test
     void missingRegionHasNoChunksAndNoRegionCopy() {
         RegionStore store = new RegionStore(tempDir, 8);
         assertTrue(store.listPresentChunks("w", "d:dim", 5, 5).isEmpty());

@@ -27,7 +27,7 @@ A **shared world map for Minecraft multiplayer**. It works like a collaborative 
 - **Shared server storage** — chunks are stored in compact fixed-size region files (16×16 chunks per file) under `data/worlds/...`, with atomic writes and corruption detection. Restarting the server keeps the map.
 - **Incremental sync** — uploads are gzipped batches. Before uploading, clients ask for lightweight per-chunk metadata (timestamp + content hash) and only upload chunks that are new, changed, or stale.
 - **Automatic stale refresh** — the server has a stale-after limit (default 6 hours); the client refresh interval (default 6 hours) can shorten it. The effective age is `min(client refresh, server stale-after)`. Loaded chunks are re-checked when they become stale and re-uploaded even if you stand still; chunks you walk back into are refreshed after a quick freshness query. Terrain edits are picked up by periodic re-scans (default every 5 minutes).
-- **Multi-world and dimensions** — the map world is derived from the Minecraft server address (or singleplayer world name), so one map server can host maps for several servers. Overworld, Nether, End and custom dimensions are separate map layers; the dimension button cycles through dimensions known on the map server. You can override the world key with `worldIdOverride` if needed.
+- **Multi-world and dimensions** — the map world ID is derived with a hash of the full identity so distinct servers and singleplayer saves never merge into one map: multiplayer servers use the server address, and singleplayer worlds combine your player profile UUID with the save folder name. Overworld, Nether, End and custom dimensions are separate map layers; the dimension button cycles through dimensions known on the map server. You can override the world key with `worldIdOverride` if needed.
 - **Built-in web viewer** — served by the map server at `/`. Sign in with the same password, pick a world/dimension, pan/zoom, fit to the full explored area, and watch new tiles appear. When zoomed far out, or when Fit needs more tiles than the normal request budget, the viewer draws a cached overview image of the explored regions instead of flooding the server with tile requests. No external assets, scripts or trackers.
 - **Hardened server** — bearer-token auth compared in constant time, per-client rate limiting, request body limits before and after gzip decompression, strict validation, Base64URL directory names (no path traversal), no client-supplied timestamps, no secrets logged. See [SECURITY.md](SECURITY.md).
 
@@ -45,7 +45,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-The map server listens on port `8787`, stores data in the `map-data` Docker volume, and serves the web viewer at <http://localhost:8787/>.
+The map server is published on `127.0.0.1:8787` (override with `MPMAP_HOST_PORT`), stores data in the `map-data` Docker volume, and serves the web viewer at <http://localhost:8787/>. The published port is loopback-only by default; put a TLS-terminating reverse proxy in front (see below) instead of exposing the plaintext backend directly.
 
 **Option B — runnable jar or Gradle:**
 
@@ -74,7 +74,7 @@ java -jar server/build/libs/multiplayer-map-server-0.1.0-all.jar --config server
 > }
 > ```
 >
-> When running behind a proxy, make sure the map server is not reachable directly (firewall / bind address) and set `trustProxy` / `MPMAP_TRUST_PROXY=true` only if the proxy overwrites `X-Forwarded-For` for every request.
+> When running behind a proxy, make sure the map server is not reachable directly (firewall / bind address; Compose binds to loopback by default) and set `trustProxy` / `MPMAP_TRUST_PROXY=true` only if the proxy overwrites `X-Forwarded-For` for every request. The mod and web viewer refuse to send the password over plain HTTP to non-localhost hosts unless you explicitly opt in (`allowInsecureHttp` in the mod config).
 
 Check that it is alive: `curl http://localhost:8787/healthz`.
 
@@ -92,7 +92,7 @@ Put `multiplayer-map-mod-0.1.0.jar` in your Minecraft `mods/` folder together wi
 ### 3. Configure the client
 
 1. Launch Minecraft, join any server (or a singleplayer world), and press **M** to open the shared map.
-2. Click **Settings** and enter your map server URL (for example `https://map.example.com` or `http://localhost:8787`) and the shared password. Click **Test Connection**, then **Save**.
+2. Click **Settings** and enter your map server URL (for example `https://map.example.com` or `http://localhost:8787`) and the shared password. Non-localhost URLs must use `https://` unless you enable **Insecure HTTP** (`allowInsecureHttp`) for a trusted private network. Click **Test Connection**, then **Save**.
    You can also edit `config/multiplayermap.json` directly (the Settings screen writes the same file).
 3. Explore. Loaded chunks near you are uploaded in the background, and the map/minimap fill in. The same happens for every player using the same map server and password.
 4. Press **N** (or use **Minimap** in the map screen) to drag the HUD minimap to a new position.
@@ -128,9 +128,10 @@ Created automatically on first launch. Edited in-game via **Settings** or with a
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `serverUrl` | `http://localhost:8787` | Map server base URL. Must use `http://` or `https://`; use HTTPS on the internet. |
+| `serverUrl` | `http://localhost:8787` | Map server base URL. Non-localhost hosts must use `https://`; plain `http://` is accepted only for `localhost`/loopback unless `allowInsecureHttp` is enabled. |
 | `password` | `""` | Shared map server password (1–256 printable ASCII chars, no spaces). Stored locally; file is saved owner-readable where supported. |
-| `worldIdOverride` | `""` | Optional map world key. Empty derives it from the Minecraft server address (e.g. `play.example.org:25565` → `play.example.org_25565`) or `singleplayer-<world name>`. |
+| `allowInsecureHttp` | `false` | Opt-in for sending the bearer password over plain HTTP to non-loopback hosts (for example a trusted private LAN). Not recommended. |
+| `worldIdOverride` | `""` | Optional map world key. Empty derives a hashed ID: `play.example.org_25565-<hash>` for multiplayer servers, or `<save folder>-<hash of profile UUID + save folder>` for singleplayer saves. |
 | `uploadEnabled` | `true` | When false, the map is read-only: no chunks are uploaded or refreshed. |
 | `minimapEnabled` | `true` | Show the HUD minimap. |
 | `minimapZoom` | `1.0` | Minimap pixels per block, clamped to `0.5`–`2.0`. |
@@ -188,7 +189,7 @@ flowchart LR
 2. **Freshness check.** For the regions containing observed chunks, the client requests `GET /api/v1/freshness`, which returns only metadata for stored chunks (server timestamp + hash) — never pixels. Results are cached briefly and updated as needed.
 3. **Upload decision.** A chunk is uploaded when it is missing on the server, its hash differs from the local snapshot, or its server timestamp is older than the effective refresh interval. If the server already has someone else's copy that this client also previously uploaded, the client yields instead of fighting (it waits for staleness or a local terrain change). If the local snapshot predates a newer server copy, the client re-captures before overwriting. A chunk with no visible columns is uploaded as a transparent snapshot so terrain that was removed is cleared on the shared map. If an upload is rejected as too large (HTTP 413), the client halves its batch size for the next attempt. If uploads are paused or the world/session changes, queued batches are never sent.
 4. **Merge and store.** The server validates the batch, timestamps it with the server clock, atomically rewrites the affected region files, invalidates affected cached tiles, and updates stats/bounds.
-5. **Serve.** Tiles are composed on demand into 256×256 PNGs (1 pixel per block, 16×16 chunks per region, transparent where nothing has been uploaded or where a chunk was cleared), cached in memory and served with strong `ETag`s. Clients revalidate visible tiles about every 15 seconds (`If-None-Match` → `304` when unchanged) and immediately invalidate affected tiles after their own uploads. The tile response's `X-Map-Chunks` header counts chunks with visible pixels, so a blank tile can be told apart from explored terrain. The server also renders a cached, ETag-validated overview PNG of the explored bounding box for the web viewer's far-zoom / Fit mode. The web viewer refreshes visible tiles/overview every 30 seconds and world stats every minute; sign-out aborts outstanding requests and clears the stored tab token.
+5. **Serve.** Tiles are composed on demand into 256×256 PNGs (1 pixel per block, 16×16 chunks per region, transparent where nothing has been uploaded or where a chunk was cleared), cached in memory and served with strong `ETag`s. Clients revalidate visible tiles about every 15 seconds (`If-None-Match` → `304` when unchanged) and immediately invalidate affected tiles after their own uploads. The tile response's `X-Map-Chunks` header counts chunks with visible pixels, so a blank tile can be told apart from explored terrain. The server also renders a cached, ETag-validated overview PNG of the explored bounding box for the web viewer's far-zoom / Fit mode; overview responses include the block bounds used (and the ETag covers those bounds), and the viewer draws with those returned bounds. The web viewer refreshes visible tiles/overview every 30 seconds and world stats every minute, honors `Retry-After` for 429 responses, and aborts outstanding requests on sign-out while clearing the stored tab token.
 
 ### Stale region refresh
 
@@ -203,7 +204,7 @@ The requirement "if you walk in a region it needs to be sent again if it is some
 - Tile / region: 256×256 blocks = 16×16 chunks, 1 pixel per block, row-major north→south, west→east.
 - Chunk payload: 1024 bytes RGBA (16×16 pixels, R,G,B,A), Base64-encoded in JSON. Alpha 0 means no data.
 - Colours come from Minecraft's map palette for the top non-air block with a map colour, with a small north/west height-based shading factor. In ceiling dimensions the scan starts just below the vanilla roof layer (offset 121 from min Y) so the Nether cave floor is mapped instead of a flat bedrock roof.
-- On disk, each region is one fixed-size binary file (~260 KiB): header `MPM1`, then 256 entries of `present(1) + updatedAt(8) + hash(8) + pixels(1024)`, big-endian. World and dimension directory names are Base64URL-encoded UTF-8 so unvalidated strings never touch the filesystem. Writes go to a temp file, are forced to disk, and atomically renamed.
+- On disk, each region is one fixed-size binary file (~260 KiB): header `MPM1`, then 256 entries of `present(1) + updatedAt(8) + hash(8) + pixels(1024)`, big-endian. World and dimension directory names are Base64URL-encoded UTF-8 so unvalidated strings never touch the filesystem. Writes go to a temp file, are forced to disk, and atomically renamed. The data directory must support atomic file replacement (for example ext4, xfs, btrfs, APFS or NTFS); uploads fail with 500 rather than silently using a non-atomic fallback if the filesystem does not support it.
 - Full protocol details and `curl` examples: [`docs/http-api.md`](docs/http-api.md).
 
 ## Security
@@ -211,7 +212,7 @@ The requirement "if you walk in a region it needs to be sent again if it is some
 Read [SECURITY.md](SECURITY.md) for the full security model. Key points:
 
 - The password is a shared bearer secret: anyone with it can read and upload map chunks for any world on that server. Use a long random password, rotate it if leaked, and run separate server instances with distinct passwords when different groups need isolation (world IDs are client-chosen labels, not an access boundary).
-- **Use HTTPS on the internet** (TLS-terminating reverse proxy). The mod refuses redirects and never puts the token in URLs; the web viewer sends it only in the `Authorization` header to the same origin.
+- **Use HTTPS on the internet** (TLS-terminating reverse proxy). The mod and web viewer refuse to send the password over plain HTTP to non-localhost hosts unless the mod's `allowInsecureHttp` opt-in is explicitly enabled. The mod refuses redirects and never puts the token in URLs; the web viewer sends it only in the `Authorization` header to the same origin.
 - The mod saves the password locally in `config/multiplayermap.json` (owner-only file permissions where supported). Never commit or share that file. `.gitignore` excludes local configs, run directories, data and `.env`.
 - The server stores only a password digest, validates all input, bounds request bodies before and after gzip decompression, rate-limits per client IP, and serves the viewer with a restrictive CSP.
 - There are no accounts, per-world permissions or encryption at rest. See SECURITY.md for what is out of scope.
@@ -254,8 +255,8 @@ scripts/                Dev-only asset generator for the icon and player marker
 ### Tests
 
 - `common`: coordinate math for negative coordinates, world-border bounds, validation, RGBA↔ARGB conversion, hashing, viewport math.
-- `server`: config precedence/validation and constructor bounds, region persistence/reloads/corruption detection, overwrite/bounds accounting, concurrent same-region updates, partial multi-region failure + retry consistency, cache invalidation + overlapping-build race, transparent/cleared chunks, PNG tile composition and ETags, overview rendering, HTTP integration tests against an ephemeral `MapServer` (auth/token format, methods, gzip + raw/decompressed body limits, Content-Type validation, stale/bounds metadata, freshness validation, rate limiting, `trustProxy`, 304s, partial-write error handling, overview conditional requests, error responses).
-- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, world ID derivation, API client parsing/auth/gzip/304/redirect/error handling against loopback stubs, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom bounds, upload batch limit policy, texture cache admission bound.
+- `server`: config precedence/validation and constructor bounds, region persistence/reloads/corruption detection, overwrite/bounds accounting, concurrent same-region updates, partial multi-region failure + retry consistency, cache invalidation + overlapping-build races for tiles and overviews, coherent overview bounds snapshots, transparent/cleared chunks, PNG tile composition and ETags, overview rendering and bounds headers, strict complete-body gzip validation, HTTP integration tests against an ephemeral `MapServer` (auth/token format with matching digests, methods, raw/decompressed body limits, Content-Type parameters, stale/bounds metadata, freshness validation, rate limiting, `trustProxy`, 304s, partial-write error handling, overview conditional requests, error responses).
+- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, hashed world ID derivation, API client parsing/auth/gzip/304/redirect/2xx-body-error handling against loopback stubs, HTTPS enforcement with loopback exception and opt-in, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom/preview coverage, deterministic upload/freshness scheduling and guard tests, 413 batch shrink/retry, texture cache admission/current-frame protection and stale-completion tests.
 
 ## Contributing and CodeRabbit
 

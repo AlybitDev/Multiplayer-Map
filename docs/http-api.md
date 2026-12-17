@@ -20,7 +20,7 @@ Timestamps are server-clock epoch milliseconds. Client-supplied timestamps are n
 
 Identifiers:
 
-- `world`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, must not contain `..`. The mod derives it from the Minecraft server address (or uses `worldIdOverride`).
+- `world`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, must not contain `..`. The mod derives a hashed ID from the Minecraft server address or from the player profile UUID plus singleplayer save folder (or uses `worldIdOverride`).
 - `dimension`: namespaced ID matching `[a-z0-9_.-]+:[a-z0-9_./-]+`, up to 128 chars, no `..`, not ending in `/`. Example: `minecraft:overworld`.
 - Chunk coordinates: `[-1875000, 1875000]` (multiples of 16 blocks within ±30,000,000 blocks). Region/tile coordinates: `[-117188, 117187]`.
 - Chunk coordinates are `floor(block / 16)`; region coordinates are `floor(chunk / 16)`. The map is north-up: +X is east/right, +Z is south/down.
@@ -118,8 +118,9 @@ Request body:
 - `pixels`: standard Base64 decoding to exactly **1024 bytes**: 16×16 pixels, row-major (north→south, west→east), 4 bytes per pixel in R, G, B, A order. Alpha 0 marks missing data.
 - The whole batch is validated before anything is stored; any invalid chunk rejects the request with `400` and **no** chunks from that request are written.
 - The server computes the content hash (first 8 bytes of SHA-256 over the 1024 pixel bytes), timestamps all chunks with its own clock, and replaces existing chunks (last accepted upload wins).
-- A transparent chunk (all alpha bytes 0) is stored normally so cleared terrain stops being shown; its hash and timestamp still appear in freshness metadata, preventing upload loops. `Content-Type` must be exactly `application/json` (an optional `; charset=...` parameter is allowed); `application/jsonp` and similar types return `415`.
-- Storage failures (for example a full disk) after some regions in a batch have already been committed return `500`. Those already-written regions stay committed, their cached tiles/overview are invalidated, and cached stats are dropped so the next metadata read rescans disk. Retrying the same batch is safe. Validation failures never write anything.
+- A transparent chunk (all alpha bytes 0) is stored normally so cleared terrain stops being shown; its hash and timestamp still appear in freshness metadata, preventing upload loops. `Content-Type` must be `application/json` with an optional `charset=...` parameter; other media types (`application/jsonp`) and unsupported parameters (`profile=...`) return `415`.
+- Storage failures (for example a full disk) after some regions in a batch have already been committed return `500`. Those already-written regions stay committed, their cached tiles/overview are invalidated, and cached stats are dropped so the next metadata read rescans disk. Retrying the same batch is accepted, but every accepted upload wins with a fresh server timestamp: if another client updated an already-committed region before the retry, the retry overwrites that newer update with the batch's original pixels (last-write-wins). Validation failures never write anything.
+- Region files are replaced with an atomic rename. If the data filesystem does not support atomic replacement, the upload fails with `500`; there is no non-atomic fallback.
 - Server response:
 
 ```json
@@ -191,12 +192,13 @@ Headers on `200`:
 - `ETag: "<sha256-of-png>"`
 - `Cache-Control: no-cache`
 - `X-Map-Width`, `X-Map-Height`: overview pixel dimensions
+- `X-Map-Min-X`, `X-Map-Min-Z`, `X-Map-Max-X`, `X-Map-Max-Z`: block bounds used to position the image
 
-`If-None-Match` is supported (`304 Not Modified`). Overviews are cached in memory and invalidated when any chunk in the dimension is uploaded.
+The `ETag` hash covers both the PNG bytes and these block bounds, so a `304` confirms image content and placement. The bounds headers are returned on both `200` and `304`; the viewer draws using the bounds returned with the overview image. Overviews are cached in memory, built from a coherent dimension snapshot, and invalidated when any chunk in the dimension is uploaded (including partial multi-region failures).
 
 ## Web viewer
 
-`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`, `overview`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out. The password input has no `name` attribute, so a native form submission cannot place the credential in a URL; requests have end-to-end deadlines including body reads, sign-out aborts them, and stale responses from older sessions/selections are ignored. When the current zoom is below the per-tile budget, the viewer draws the `/overview` image at the explored bounds; zooming in switches to ordinary tiles.
+`GET /` (or `/index.html`) serves the bundled single-page viewer with a restrictive CSP (`default-src 'self'`, same-origin connect, inline styles/script only, `frame-ancestors 'none'`). The page calls the same authenticated API endpoints (`info`, `worlds`, `tile`, `overview`) from the browser with an `Authorization: Bearer` header and stores the password only in tab-scoped `sessionStorage` unless the user opts out. The password input has no `name` attribute, so a native form submission cannot place the credential in a URL; requests have end-to-end deadlines including body reads, sign-out aborts them, and stale responses from older sessions/selections are ignored. When the current zoom is below the per-tile budget, the viewer draws the `/overview` image using the bounds returned with that image; zooming in switches to ordinary tiles. Fit can zoom out below the normal minimum scale for very large explored extents when showing the overview. The viewer refuses to send the bearer password over plain HTTP from a non-loopback origin; serve it over HTTPS (localhost works over HTTP). Requests honor `Retry-After` delays on HTTP 429, including for overview images, and manual Refresh keeps rate-limit deadlines while clearing transient backoff.
 
 ## Storage layout
 

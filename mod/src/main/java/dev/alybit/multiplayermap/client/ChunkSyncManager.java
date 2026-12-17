@@ -18,6 +18,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.function.LongSupplier;
 
 /**
  * Discovers loaded chunks around the player, captures their map pixels, compares them
@@ -84,7 +86,19 @@ public final class ChunkSyncManager {
     private record UploadEntry(long key, TrackedChunk chunk, String hash, byte[] pixels) {
     }
 
+    interface ChunkCaptureSource {
+        ChunkSnapshot capture(int chunkX, int chunkZ);
+    }
+
+    interface ChunkCaptureFn {
+        ChunkSnapshot capture(ClientLevel level, int chunkX, int chunkZ);
+    }
+
     private final MapClient client;
+    private final LongSupplier clock;
+    private final Executor callbackExecutor;
+    private final Executor workExecutor;
+    private final ChunkCaptureFn captureFn;
     private final Map<Long, TrackedChunk> tracked = new LinkedHashMap<>();
     private final Map<RegionKey, RegionState> regions = new HashMap<>();
     private final LinkedHashSet<Long> uploadQueue = new LinkedHashSet<>();
@@ -107,7 +121,17 @@ public final class ChunkSyncManager {
     private long lastInfoFetchAtMillis;
 
     public ChunkSyncManager(MapClient client) {
+        this(client, System::currentTimeMillis, task -> Minecraft.getInstance().execute(task),
+                client.executor(), ChunkCapture::capture);
+    }
+
+    ChunkSyncManager(MapClient client, LongSupplier clock, Executor callbackExecutor,
+                     Executor workExecutor, ChunkCaptureFn captureFn) {
         this.client = client;
+        this.clock = clock;
+        this.callbackExecutor = callbackExecutor;
+        this.workExecutor = workExecutor;
+        this.captureFn = captureFn;
     }
 
     /** Called on world join, dimension change, disconnect and config reload. */
@@ -150,8 +174,8 @@ public final class ChunkSyncManager {
             return;
         }
 
-        long now = System.currentTimeMillis();
-        maybeRequestInfo(minecraft, api, now);
+        long now = clock.getAsLong();
+        maybeRequestInfo(api, now);
 
         tickCounter++;
         if (tickCounter % DISCOVERY_INTERVAL_TICKS == 0) {
@@ -160,12 +184,12 @@ public final class ChunkSyncManager {
         captureDue(minecraft, now);
         if (tickCounter % PUMP_INTERVAL_TICKS == 0) {
             decideAndEnqueue(now);
-            pumpFreshness(minecraft, api, now);
-            pumpUpload(minecraft, api, now);
+            pumpFreshness(api, now);
+            pumpUpload(api, now);
         }
     }
 
-    private void maybeRequestInfo(Minecraft minecraft, MapApiClient api, long now) {
+    private void maybeRequestInfo(MapApiClient api, long now) {
         MapApiClient.ServerInfo info = client.serverInfo();
         boolean needsInfo = info == null || now - lastInfoFetchAtMillis >= INFO_REFRESH_MILLIS;
         if (!needsInfo || infoInFlight || now < nextInfoAt) {
@@ -174,15 +198,15 @@ public final class ChunkSyncManager {
         infoInFlight = true;
         long expectedSession = session;
         long expectedGeneration = client.generation();
-        client.executor().execute(() -> {
+        workExecutor.execute(() -> {
             try {
                 MapApiClient.ServerInfo fetched = api.info();
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     infoInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     if (fetched.protocol() != Protocol.VERSION) {
                         nextInfoAt = nowMillis + 60_000L;
                         client.reportError("Map server uses protocol " + fetched.protocol()
@@ -199,12 +223,12 @@ public final class ChunkSyncManager {
                     client.clearError();
                 });
             } catch (RuntimeException e) {
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     infoInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     nextInfoAt = nowMillis + (isAuthOrRateLimit(e) ? 15_000L : 5_000L);
                     client.reportError(errorMessage(e, "Could not contact map server."));
                 });
@@ -235,7 +259,7 @@ public final class ChunkSyncManager {
                 if (chunk == null || chunk.isEmpty()) {
                     continue;
                 }
-                tracked.put(key, new TrackedChunk(cx, cz));
+                trackChunk(cx, cz);
             }
         }
 
@@ -258,11 +282,20 @@ public final class ChunkSyncManager {
         uploadQueue.removeIf(key -> !tracked.containsKey(key));
     }
 
+    /** Package-private entry point for deterministic scheduling tests. */
+    void trackChunk(int cx, int cz) {
+        tracked.putIfAbsent(MapMath.chunkKey(cx, cz), new TrackedChunk(cx, cz));
+    }
+
     private void captureDue(Minecraft minecraft, long now) {
         ClientLevel level = minecraft.level;
         if (level == null) {
             return;
         }
+        captureDue(now, (cx, cz) -> captureFn.capture(level, cx, cz));
+    }
+
+    void captureDue(long now, ChunkCaptureSource source) {
         int budget = MAX_CAPTURES_PER_TICK;
         for (TrackedChunk tc : tracked.values()) {
             if (budget <= 0) {
@@ -279,7 +312,7 @@ public final class ChunkSyncManager {
             budget--;
             ChunkSnapshot snapshot;
             try {
-                snapshot = ChunkCapture.capture(level, tc.cx, tc.cz);
+                snapshot = source.capture(tc.cx, tc.cz);
             } catch (RuntimeException e) {
                 LOGGER.warn("Failed to capture chunk {},{}", tc.cx, tc.cz, e);
                 tc.nextCaptureAtMillis = now + UNLOADED_RETRY_MILLIS;
@@ -304,7 +337,7 @@ public final class ChunkSyncManager {
         }
     }
 
-    private void decideAndEnqueue(long now) {
+    void decideAndEnqueue(long now) {
         long refreshMillis = client.effectiveRefreshMillis();
         long serverNow = now + client.serverClockOffsetMs();
         for (Map.Entry<Long, TrackedChunk> entry : tracked.entrySet()) {
@@ -371,7 +404,7 @@ public final class ChunkSyncManager {
         tc.queued = true;
     }
 
-    private void pumpFreshness(Minecraft minecraft, MapApiClient api, long now) {
+    void pumpFreshness(MapApiClient api, long now) {
         if (freshnessInFlight || now < freshnessBackoffUntil) {
             return;
         }
@@ -413,15 +446,15 @@ public final class ChunkSyncManager {
         long expectedGeneration = client.generation();
         String requestWorld = world;
         String requestDimension = dimension;
-        client.executor().execute(() -> {
+        workExecutor.execute(() -> {
             try {
                 MapApiClient.FreshnessResult result = api.freshness(requestWorld, requestDimension, payload);
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     freshnessInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     long previousStaleAfter = client.serverStaleAfterSeconds();
                     client.setServerStaleAfterSeconds(result.staleAfterSeconds());
                     client.setServerClockOffset(result.serverTime() - nowMillis);
@@ -453,12 +486,12 @@ public final class ChunkSyncManager {
                     client.clearError();
                 });
             } catch (RuntimeException e) {
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     freshnessInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     freshnessFailures++;
                     freshnessBackoffUntil = nowMillis + backoffMillis(freshnessFailures, statusOf(e));
                     client.reportError(errorMessage(e, "Could not refresh map metadata."));
@@ -467,7 +500,7 @@ public final class ChunkSyncManager {
         });
     }
 
-    private void pumpUpload(Minecraft minecraft, MapApiClient api, long now) {
+    void pumpUpload(MapApiClient api, long now) {
         if (uploadInFlight || now < uploadBackoffUntil || now < nextUploadAt || uploadQueue.isEmpty()) {
             return;
         }
@@ -509,33 +542,38 @@ public final class ChunkSyncManager {
         String requestDimension = dimension;
         final List<UploadEntry> sentBatch = List.copyOf(batch);
 
-        client.executor().execute(() -> {
+        workExecutor.execute(() -> {
             if (!uploadAllowed(expectedSession, expectedGeneration)) {
                 // Uploads were paused or the world/config session changed after this batch was
                 // queued: never start the HTTP request, release the batch on the client thread.
-                minecraft.execute(() -> releaseSkippedUpload(sentBatch, expectedSession, expectedGeneration));
+                callbackExecutor.execute(() -> releaseSkippedUpload(sentBatch, expectedSession, expectedGeneration));
                 return;
             }
             try {
                 MapApiClient.IngestResult result = api.ingest(requestWorld, requestDimension, chunks);
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     uploadInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     if (result.accepted() != sentBatch.size()) {
                         handleUploadFailure(sentBatch, "Map server accepted only " + result.accepted()
                                 + " of " + sentBatch.size() + " chunks.", 400, nowMillis);
                         return;
                     }
-                    long previousStaleAfter = client.serverStaleAfterSeconds();
-                    client.setServerStaleAfterSeconds(result.staleAfterSeconds());
-                    client.setServerClockOffset(result.serverTime() - nowMillis);
-                    if (previousStaleAfter != result.staleAfterSeconds()) {
-                        // Re-evaluate other chunks against the new refresh budget; chunks in this
-                        // batch are still marked uploading and get their own schedule below.
-                        resetCheckSchedules();
+                    long acknowledgedServerTime = result.bodyReadable()
+                            ? result.serverTime()
+                            : nowMillis + client.serverClockOffsetMs();
+                    if (result.bodyReadable()) {
+                        long previousStaleAfter = client.serverStaleAfterSeconds();
+                        client.setServerStaleAfterSeconds(result.staleAfterSeconds());
+                        client.setServerClockOffset(result.serverTime() - nowMillis);
+                        if (previousStaleAfter != result.staleAfterSeconds()) {
+                            // Re-evaluate other chunks against the new refresh budget; chunks in this
+                            // batch are still marked uploading and get their own schedule below.
+                            resetCheckSchedules();
+                        }
                     }
                     long refreshMillis = client.effectiveRefreshMillis();
                     long nextCheck = nowMillis + Math.max(5_000L, refreshMillis + 1000L);
@@ -551,7 +589,7 @@ public final class ChunkSyncManager {
                             tc.nextCheckAtMillis = nextCheck;
                             RegionState state = regions.get(tc.region);
                             if (state != null) {
-                                state.chunks.put(entry.key(), new ServerChunk(result.serverTime(), entry.hash()));
+                                state.chunks.put(entry.key(), new ServerChunk(acknowledgedServerTime, entry.hash()));
                                 state.writeRevision++;
                             }
                         }
@@ -568,12 +606,12 @@ public final class ChunkSyncManager {
                     client.clearError();
                 });
             } catch (RuntimeException e) {
-                minecraft.execute(() -> {
+                callbackExecutor.execute(() -> {
                     if (!isCurrent(expectedSession, expectedGeneration)) {
                         return;
                     }
                     uploadInFlight = false;
-                    long nowMillis = System.currentTimeMillis();
+                    long nowMillis = clock.getAsLong();
                     handleUploadFailure(sentBatch, errorMessage(e, "Chunk upload failed."), statusOf(e), nowMillis);
                 });
             }
@@ -629,7 +667,7 @@ public final class ChunkSyncManager {
                 uploadQueue.add(entry.key());
             }
         }
-        nextUploadAt = System.currentTimeMillis() + UPLOAD_INTERVAL_MILLIS;
+        nextUploadAt = clock.getAsLong() + UPLOAD_INTERVAL_MILLIS;
     }
 
     /**
@@ -658,6 +696,26 @@ public final class ChunkSyncManager {
 
     private boolean isCurrent(long expectedSession, long expectedGeneration) {
         return session == expectedSession && client.generation() == expectedGeneration;
+    }
+
+    // ------------------------------------------------------------------ package-private test accessors
+
+    MapApiClient.ServerChunk regionChunkForTest(int rx, int rz, int cx, int cz) {
+        RegionState state = regions.get(new RegionKey(rx, rz));
+        ServerChunk chunk = state == null ? null : state.chunks.get(MapMath.chunkKey(cx, cz));
+        return chunk == null ? null : new MapApiClient.ServerChunk(cx, cz, chunk.updatedAt(), chunk.hash());
+    }
+
+    int uploadQueueSizeForTest() {
+        return uploadQueue.size();
+    }
+
+    boolean isChunkQueuedForTest(int cx, int cz) {
+        return uploadQueue.contains(MapMath.chunkKey(cx, cz));
+    }
+
+    int uploadBatchLimitForTest() {
+        return uploadBatchLimit;
     }
 
     private static long backoffMillis(int failures, int status) {

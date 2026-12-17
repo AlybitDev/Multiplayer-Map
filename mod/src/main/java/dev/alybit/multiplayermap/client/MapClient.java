@@ -275,12 +275,21 @@ public final class MapClient {
         }
         ServerData server = minecraft.getCurrentServer();
         if (server != null && server.ip != null && !server.ip.isBlank()) {
-            return MapConfig.sanitizeWorldId(server.ip, "minecraft-server");
+            String address = server.ip.trim().toLowerCase(java.util.Locale.ROOT);
+            return MapConfig.derivedWorldId(address, "server|" + address, "minecraft-server");
         }
         IntegratedServer singleplayer = minecraft.getSingleplayerServer();
         if (singleplayer != null) {
-            String name = singleplayer.getWorldData().getLevelName();
-            return MapConfig.sanitizeWorldId("singleplayer-" + name, "singleplayer-world");
+            String levelName = singleplayer.getWorldData().getLevelName();
+            Path serverDir = singleplayer.getServerDirectory();
+            String folder = serverDir != null && serverDir.getFileName() != null
+                    ? serverDir.getFileName().toString()
+                    : levelName;
+            java.util.UUID profileId = minecraft.getUser() == null ? null : minecraft.getUser().getProfileId();
+            // The save folder is unique within a player's saves directory, and the profile UUID
+            // prevents independent players' same-named singleplayer saves from colliding.
+            String identity = "singleplayer|" + (profileId == null ? "" : profileId) + "|" + folder;
+            return MapConfig.derivedWorldId(folder, identity, "singleplayer-world");
         }
         return currentWorldKey.isEmpty() ? "minecraft-server" : currentWorldKey;
     }

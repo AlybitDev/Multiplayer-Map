@@ -39,6 +39,7 @@ class MapApiClientTest {
     private String redirectTargetUrl;
     private final AtomicInteger redirectTargetHits = new AtomicInteger();
     private CountDownLatch stalledBodyRelease = new CountDownLatch(1);
+    private CountDownLatch slowHeadersSent = new CountDownLatch(1);
     private final AtomicReference<String> lastAuth = new AtomicReference<>();
     private final AtomicReference<String> lastIngestBody = new AtomicReference<>();
     private final AtomicReference<String> lastIngestEncoding = new AtomicReference<>();
@@ -103,6 +104,9 @@ class MapApiClientTest {
         } else if (path.startsWith("/err429stall/")) {
             mode = "err429stall";
             path = path.substring("/err429stall".length());
+        } else if (path.startsWith("/stallingest/")) {
+            mode = "stallingest";
+            path = path.substring("/stallingest".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -142,14 +146,18 @@ class MapApiClientTest {
                 exchange.close();
                 return;
             }
-            case "slowbody", "err429stall" -> {
-                int status = mode.equals("err429stall") ? 429 : 200;
+            case "slowbody", "err429stall", "stallingest" -> {
+                int status = switch (mode) {
+                    case "err429stall" -> 429;
+                    default -> 200;
+                };
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.getResponseHeaders().set("Retry-After", "60");
                 exchange.sendResponseHeaders(status, 100);
                 OutputStream out = exchange.getResponseBody();
                 out.write('{');
                 out.flush();
+                slowHeadersSent.countDown();
                 try {
                     stalledBodyRelease.await(5, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
@@ -358,23 +366,49 @@ class MapApiClientTest {
     }
 
     @Test
-    void stalledResponseBodyHitsTheEndToEndDeadline() {
-        MapApiClient client = new MapApiClient(config(base + "/slowbody"), Duration.ofMillis(250));
+    void stalledResponseBodyHitsTheEndToEndDeadline() throws Exception {
+        MapApiClient client = new MapApiClient(config(base + "/slowbody"), Duration.ofSeconds(1));
         long started = System.nanoTime();
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertTrue(error.getMessage().contains("timed out"), error.getMessage());
-        assertTrue(elapsedMillis >= 200 && elapsedMillis < 3000, "elapsed " + elapsedMillis + " ms");
+        assertTrue(elapsedMillis >= 800 && elapsedMillis < 5000, "elapsed " + elapsedMillis + " ms");
+        assertTrue(slowHeadersSent.await(1, TimeUnit.SECONDS), "stub must have sent headers before the deadline");
         stalledBodyRelease.countDown();
     }
 
     @Test
-    void stalledErrorBodyPreservesHttpStatus() {
-        MapApiClient client = new MapApiClient(config(base + "/err429stall"), Duration.ofMillis(250));
+    void stalledErrorBodyPreservesHttpStatus() throws Exception {
+        MapApiClient client = new MapApiClient(config(base + "/err429stall"), Duration.ofSeconds(1));
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, client::info);
         assertEquals(429, error.statusCode());
         assertTrue(error.getMessage().contains("rate limit"), error.getMessage());
+        assertTrue(slowHeadersSent.await(1, TimeUnit.SECONDS), "stub must have sent headers before the deadline");
         stalledBodyRelease.countDown();
+    }
+
+    @Test
+    void stalledIngestBodyStillCountsAsDelivered() throws Exception {
+        MapApiClient client = new MapApiClient(config(base + "/stallingest"), Duration.ofSeconds(1));
+        byte[] pixels = new byte[Protocol.CHUNK_PIXEL_BYTES];
+        MapApiClient.IngestResult result = client.ingest("w", "d:dim",
+                List.of(new MapApiClient.UploadChunk(1, 2, pixels)));
+        assertEquals(1, result.accepted());
+        assertFalse(result.bodyReadable());
+        assertEquals(0L, result.staleAfterSeconds());
+        assertEquals(0L, result.serverTime());
+        assertTrue(slowHeadersSent.await(1, TimeUnit.SECONDS));
+        stalledBodyRelease.countDown();
+    }
+
+    @Test
+    void malformedIngestBodyStillCountsAsDelivered() {
+        MapApiClient client = new MapApiClient(config(base + "/badjson"));
+        byte[] pixels = new byte[Protocol.CHUNK_PIXEL_BYTES];
+        MapApiClient.IngestResult result = client.ingest("w", "d:dim",
+                List.of(new MapApiClient.UploadChunk(1, 2, pixels)));
+        assertEquals(1, result.accepted());
+        assertFalse(result.bodyReadable());
     }
 
     @Test
@@ -401,6 +435,18 @@ class MapApiClientTest {
         MapConfig badPassword = config("http://localhost:8787");
         badPassword.password = "has spaces";
         assertTrue(assertThrows(IllegalArgumentException.class, () -> new MapApiClient(badPassword)).getMessage().contains("printable ASCII"));
+
+        MapConfig insecureRemote = config("http://map.example.com:8787");
+        IllegalArgumentException insecureError = assertThrows(IllegalArgumentException.class,
+                () -> new MapApiClient(insecureRemote));
+        assertTrue(insecureError.getMessage().contains("https://"));
+        insecureRemote.allowInsecureHttp = true;
+        assertEquals("http://map.example.com:8787/", new MapApiClient(insecureRemote).displayBaseUrl());
+
+        // Plain HTTP remains allowed for loopback hosts.
+        assertEquals("http://localhost:8787/", new MapApiClient(config("http://localhost:8787")).displayBaseUrl());
+        assertEquals("http://127.0.0.1:8787/", new MapApiClient(config("http://127.0.0.1:8787")).displayBaseUrl());
+        assertEquals("http://[::1]:8787/", new MapApiClient(config("http://[::1]:8787")).displayBaseUrl());
 
         MapApiClient valid = new MapApiClient(config("https://example.com:8443/map/"));
         assertEquals("https://example.com:8443/map/", valid.displayBaseUrl());

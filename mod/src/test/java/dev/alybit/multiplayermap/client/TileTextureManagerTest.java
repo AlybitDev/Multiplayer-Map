@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -90,17 +91,48 @@ class TileTextureManagerTest {
         TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, clock::get,
                 (key, etag) -> new MapApiClient.TileResult(200, validPng, "\"etag\""), factory);
 
-        for (int i = 0; i < 200; i++) {
+        for (int i = 0; i < 400; i++) {
             tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", i, 0), 1_000_000L + i);
-            assertEquals(Math.min(i + 1, 160), tiles.cachedEntryCount(), "cache must never exceed 160 entries");
+            assertEquals(Math.min(i + 1, 320), tiles.cachedEntryCount(), "cache must never exceed 320 entries");
         }
-        // All 160 admitted entries are still fetching; later keys are deferred, not enqueued.
-        assertEquals(160, work.pending(), "excess lookups must not queue work for entries that cannot be retained");
+        // All 320 admitted entries are still fetching; later keys are deferred, not enqueued.
+        assertEquals(320, work.pending(), "excess lookups must not queue work for entries that cannot be retained");
 
         // Re-requesting a retained key refreshes it in place rather than evicting extra entries.
-        tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", 199, 0), 1_005_000L);
-        assertEquals(160, tiles.cachedEntryCount());
-        assertEquals(160, work.pending());
+        tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", 399, 0), 1_005_000L);
+        assertEquals(320, tiles.cachedEntryCount());
+        assertEquals(320, work.pending());
+    }
+
+    @Test
+    void currentFrameTilesAreNotEvictedButOlderOnesCanMakeRoom() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> new MapApiClient.TileResult(200, validPng, "\"etag\""), factory);
+
+        for (int i = 0; i < 320; i++) {
+            tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", i, 0), 1_000_000L);
+        }
+        work.runAll();
+        assertEquals(320, tiles.cachedEntryCount());
+
+        // Touch every retained tile in this frame, then request one more: no victim from this frame.
+        for (int i = 0; i < 320; i++) {
+            tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", i, 0), 1_000_001L);
+        }
+        assertEquals(0, work.pending(), "touching tiles within the revalidation window must not refetch them");
+        TileTextureManager.TileKey extra = new TileTextureManager.TileKey("w", "d:dim", 320, 0);
+        assertNull(tiles.textureFor(extra, 1_000_001L));
+        assertEquals(320, tiles.cachedEntryCount());
+
+        // On the next frame the older tiles are protected no longer, so one can be evicted.
+        assertNull(tiles.textureFor(extra, 1_000_002L));
+        assertEquals(320, tiles.cachedEntryCount());
+        assertEquals(1, factory.released.size());
+        assertEquals(1, work.pending());
     }
 
     @Test
@@ -149,13 +181,23 @@ class TileTextureManagerTest {
         // Refresh resets the revalidation deadline and sends the stored ETag.
         tiles.markAllForRefresh();
         assertSame(original, tiles.textureFor(key, 1_000_100L));
+        assertEquals(1, work.pending());
+        clock.set(1_000_500L); // the 304 completes at this time and refreshes lastVerified
         work.runAll();
         assertEquals(2, calls.get());
         assertEquals(Arrays.asList(null, "\"etag-1\""), sentEtags);
 
         // A 304 keeps the existing texture and suppresses another revalidation for 15 seconds.
-        assertSame(original, tiles.textureFor(key, 1_002_000L));
+        assertSame(original, tiles.textureFor(key, 1_010_000L));
+        assertEquals(0, work.pending(), "no revalidation before the 15-second deadline");
         assertEquals(2, calls.get());
+        // At the deadline exactly one request is queued and sends the ETag from the 304 response.
+        assertSame(original, tiles.textureFor(key, 1_015_500L));
+        assertEquals(1, work.pending());
+        work.runAll();
+        assertEquals(3, calls.get());
+        assertEquals("\"etag-2\"", sentEtags.get(2));
+        assertSame(original, tiles.textureFor(key, 1_015_500L));
         assertEquals(1, factory.created);
         assertTrue(factory.released.isEmpty());
     }

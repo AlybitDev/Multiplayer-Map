@@ -254,6 +254,8 @@
     centerX: 0,
     centerZ: 0,
     scale: 1,
+    /** Bounds-derived lower scale bound for Fit when the explored area is very large. */
+    fitMinScale: MIN_VIEW_SCALE,
     cssW: 800,
     cssH: 600,
     dpr: 1,
@@ -291,6 +293,34 @@
     const error = new Error(message);
     error.status = status || 0;
     return error;
+  }
+
+  function isLoopbackHostname(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true;
+    if (!host.startsWith('127.')) return false;
+    const parts = host.split('.');
+    return parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+  }
+
+  /** Never transmit the bearer password over plain HTTP to a non-loopback origin. */
+  function assertSecureTransport() {
+    if (window.location.protocol === 'https:' || isLoopbackHostname(window.location.hostname)) return;
+    throw httpError('Refusing to send the map password over plain HTTP. Open the viewer over HTTPS, or use localhost.', 0);
+  }
+
+  function retryAfterMs(res, fallbackMs) {
+    const raw = res && res.headers ? res.headers.get('Retry-After') : null;
+    if (!raw) return fallbackMs;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.max(1000, Math.min(3600000, Math.round(seconds * 1000)));
+    }
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) {
+      return Math.max(1000, Math.min(3600000, dateMs - Date.now()));
+    }
+    return fallbackMs;
   }
 
   function storageGet(key) {
@@ -333,6 +363,7 @@
    * both response headers and body reads, and sign-out aborts every outstanding request.
    */
   async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
+    assertSecureTransport();
     const controller = new AbortController();
     state.inflight.add(controller);
     const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
@@ -404,9 +435,13 @@
     return Math.max(MIN_VIEW_SCALE, largest / (TILE_SIZE * MAX_TILES_PER_AXIS));
   }
 
+  function minViewScale() {
+    return Math.min(MIN_VIEW_SCALE, Number.isFinite(state.fitMinScale) ? state.fitMinScale : MIN_VIEW_SCALE);
+  }
+
   function clampScale(scale) {
     if (!Number.isFinite(scale)) return 1;
-    return Math.min(MAX_VIEW_SCALE, Math.max(MIN_VIEW_SCALE, scale));
+    return Math.min(MAX_VIEW_SCALE, Math.max(minViewScale(), scale));
   }
 
   function boundCenter() {
@@ -419,6 +454,7 @@
     if (!meta || !Number.isFinite(meta.centerX) || !Number.isFinite(meta.centerZ)) {
       state.centerX = 0;
       state.centerZ = 0;
+      state.fitMinScale = MIN_VIEW_SCALE;
       state.scale = clampScale(1);
       updateZoomLabel();
       return;
@@ -429,9 +465,12 @@
     const heightBlocks = Math.max(TILE_SIZE, meta.maxZ - meta.minZ);
     let scale = Math.min((state.cssW * 0.86) / widthBlocks, (state.cssH * 0.86) / heightBlocks);
     if (!Number.isFinite(scale) || scale <= 0) scale = 1;
-    // Fit may go below tileModeMinScale(): the renderer then shows the overview of the full
-    // explored bounds, and detailed tiles take over as soon as the user zooms back in.
-    state.scale = clampScale(Math.min(2.0, scale));
+    const fitScale = Math.min(2.0, scale);
+    // Fit may go below MIN_VIEW_SCALE for very large explored bounds; remember that bounds-derived
+    // minimum so resizing keeps the whole extent visible. The renderer switches to the overview
+    // whenever the scale is below tileModeMinScale(), keeping detailed tile requests bounded.
+    state.fitMinScale = Math.max(1e-6, Math.min(MIN_VIEW_SCALE, fitScale));
+    state.scale = clampScale(fitScale);
     updateZoomLabel();
   }
 
@@ -621,12 +660,28 @@
     return `${state.world}\u0000${state.dim}\u0000${meta.minX},${meta.minZ},${meta.maxX},${meta.maxZ}`;
   }
 
+  function overviewBoundsFromResponse(res) {
+    const minX = Number(res.headers.get('X-Map-Min-X'));
+    const minZ = Number(res.headers.get('X-Map-Min-Z'));
+    const maxX = Number(res.headers.get('X-Map-Max-X'));
+    const maxZ = Number(res.headers.get('X-Map-Max-Z'));
+    if (![minX, minZ, maxX, maxZ].every(Number.isFinite) || maxX <= minX || maxZ <= minZ) return null;
+    return { minX, minZ, maxX, maxZ };
+  }
+
+  function sameBounds(a, b) {
+    return Boolean(a && b && a.minX === b.minX && a.minZ === b.minZ && a.maxX === b.maxX && a.maxZ === b.maxZ);
+  }
+
   function ensureOverview(meta) {
     const key = overviewKeyFor(meta);
     let overview = state.overview;
     if (!overview || overview.key !== key) {
       if (overview && overview.bitmap) overview.bitmap.close();
-      overview = { key, bitmap: null, etag: null, lastVerified: 0, loading: false, failed: false, errorCount: 0, nextRetry: 0 };
+      overview = {
+        key, bitmap: null, etag: null, bounds: null, lastVerified: 0, loading: false,
+        failed: false, errorCount: 0, nextRetry: 0, rateLimited: false
+      };
       state.overview = overview;
     }
     if (overview.loading) return;
@@ -653,17 +708,35 @@
         throw httpError('Incorrect map server password.', 401);
       }
       if (res.status === 304) {
-        if (overview.bitmap) {
+        const bounds = overviewBoundsFromResponse(res);
+        if (overview.bitmap && bounds && sameBounds(bounds, overview.bounds)) {
           overview.lastVerified = Date.now();
           overview.failed = false;
           overview.errorCount = 0;
           overview.nextRetry = 0;
+          overview.rateLimited = false;
+        } else if (overview.bitmap) {
+          // The 304 validator must cover placement as well as image content; if the bounds are
+          // missing or changed, drop the cached copy and fetch the full overview again.
+          overview.bitmap.close();
+          overview.bitmap = null;
+          overview.etag = null;
+          overview.bounds = null;
+          overview.lastVerified = 0;
+          overview.nextRetry = 0;
+          scheduleRender();
         }
         return;
       }
-      if (!res.ok) throw httpError(errorFromResponseBody(res.status, body), res.status);
+      if (!res.ok) {
+        const error = httpError(errorFromResponseBody(res.status, body), res.status);
+        if (res.status === 429) error.retryAfterMs = retryAfterMs(res, 15000);
+        throw error;
+      }
       const type = (res.headers.get('Content-Type') || '').toLowerCase();
       if (!type.startsWith('image/png')) throw httpError('Map server returned an invalid overview image.', res.status);
+      const bounds = overviewBoundsFromResponse(res);
+      if (!bounds) throw httpError('Map server returned an overview without valid bounds.', res.status);
       const bitmap = await createImageBitmap(new Blob([body], { type: 'image/png' }));
       if (session !== state.sessionId || epoch !== state.epoch || state.overview !== overview) {
         bitmap.close();
@@ -672,17 +745,22 @@
       if (overview.bitmap) overview.bitmap.close();
       overview.bitmap = bitmap;
       overview.etag = res.headers.get('ETag');
+      overview.bounds = bounds;
       overview.lastVerified = Date.now();
       overview.failed = false;
       overview.errorCount = 0;
       overview.nextRetry = 0;
+      overview.rateLimited = false;
       scheduleRender();
     }).catch(err => {
       if (session !== state.sessionId || epoch !== state.epoch || state.overview !== overview) return;
       if (err && (err.cancelled || err.status === 401)) return;
       overview.failed = true;
       overview.errorCount++;
-      overview.nextRetry = Date.now() + Math.min(60000, 2000 * (2 ** Math.min(overview.errorCount, 5)));
+      overview.rateLimited = Boolean(err && err.status === 429);
+      overview.nextRetry = Date.now() + (overview.rateLimited
+        ? (err.retryAfterMs || 15000)
+        : Math.min(60000, 2000 * (2 ** Math.min(overview.errorCount, 5))));
       const nowMs = Date.now();
       if (nowMs - state.lastTileErrorAt > 15000) {
         state.lastTileErrorAt = nowMs;
@@ -777,7 +855,9 @@
         return;
       }
       if (!res.ok) {
-        throw httpError(errorFromResponseBody(res.status, body), res.status);
+        const error = httpError(errorFromResponseBody(res.status, body), res.status);
+        if (res.status === 429) error.retryAfterMs = retryAfterMs(res, 15000);
+        throw error;
       }
       const type = (res.headers.get('Content-Type') || '').toLowerCase();
       if (!type.startsWith('image/png')) throw httpError('Map server returned an invalid tile.', res.status);
@@ -807,7 +887,7 @@
       tile.errorCount++;
       tile.rateLimited = Boolean(err && err.status === 429);
       tile.nextRetry = Date.now() + (tile.rateLimited
-        ? 15000
+        ? (err.retryAfterMs || 15000)
         : Math.min(60000, 2000 * (2 ** Math.min(tile.errorCount, 5))));
       const nowMs = Date.now();
       if (nowMs - state.lastTileErrorAt > 15000) {
@@ -875,10 +955,12 @@
       ensureOverview(meta);
       const overview = state.overview;
       if (overview && overview.key === overviewKeyFor(meta) && overview.bitmap) {
-        const x0 = Math.round(originX + meta.minX * scale);
-        const y0 = Math.round(originY + meta.minZ * scale);
-        const x1 = Math.round(originX + meta.maxX * scale);
-        const y1 = Math.round(originY + meta.maxZ * scale);
+        // Use the bounds returned with the overview image, not possibly stale /worlds metadata.
+        const bounds = overview.bounds || meta;
+        const x0 = Math.round(originX + bounds.minX * scale);
+        const y0 = Math.round(originY + bounds.minZ * scale);
+        const x1 = Math.round(originX + bounds.maxX * scale);
+        const y1 = Math.round(originY + bounds.maxZ * scale);
         ctx.imageSmoothingEnabled = true;
         ctx.drawImage(overview.bitmap, x0, y0, x1 - x0, y1 - y0);
         ctx.imageSmoothingEnabled = false;
@@ -1046,7 +1128,11 @@
     }
     if (state.overview && !state.overview.loading) {
       state.overview.lastVerified = 0;
-      if (!state.overview.loading) state.overview.nextRetry = 0;
+      if (!state.overview.rateLimited) {
+        // Honor server Retry-After for 429 overview responses; only transient errors retry now.
+        state.overview.nextRetry = 0;
+        state.overview.errorCount = 0;
+      }
     }
     try {
       const result = await refreshWorlds({ fit: false });
@@ -1130,6 +1216,7 @@
       state.dim = '';
       state.dimMeta = null;
       state.hasView = false;
+      state.fitMinScale = MIN_VIEW_SCALE;
       state.epoch++;
       state.worldsRequestId++;
       state.refreshSerial++;
@@ -1167,6 +1254,7 @@
     state.dim = '';
     state.dimMeta = null;
     state.hasView = false;
+    state.fitMinScale = MIN_VIEW_SCALE;
     state.worldsRequestId++;
     state.refreshSerial++;
     state.dragging = false;

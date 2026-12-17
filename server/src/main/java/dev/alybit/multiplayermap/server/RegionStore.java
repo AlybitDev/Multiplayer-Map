@@ -10,7 +10,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -169,7 +168,7 @@ public final class RegionStore {
         }
 
         DimKey dimKey = new DimKey(world, dimension);
-        Object dimLock = dimLocks.computeIfAbsent(dimKey, ignored -> new Object());
+        Object dimLock = dimensionLockFor(dimKey);
         Set<RegionKey> changed = new HashSet<>();
         int addedChunks = 0;
         int newRegions = 0;
@@ -362,16 +361,38 @@ public final class RegionStore {
     public DimStats statsFor(String world, String dimension) {
         requireValidWorldAndDimension(world, dimension);
         DimKey dimKey = new DimKey(world, dimension);
-        Object dimLock = dimLocks.computeIfAbsent(dimKey, ignored -> new Object());
+        DimStats known = statsCache.get(dimKey);
+        if (known != null) {
+            return known;
+        }
+        // Missing dimensions are common for arbitrary valid IDs; return empty without creating
+        // permanent lock/cache entries for them.
+        if (!Files.isDirectory(dimDir(world, dimension))) {
+            return DimStats.EMPTY;
+        }
+        Object dimLock = dimensionLockFor(dimKey);
         synchronized (dimLock) {
             DimStats cached = statsCache.get(dimKey);
             if (cached != null) {
                 return cached;
             }
+            if (!Files.isDirectory(dimDir(world, dimension))) {
+                return DimStats.EMPTY;
+            }
             DimStats stats = scanStats(world, dimension);
             statsCache.put(dimKey, stats);
             return stats;
         }
+    }
+
+    /** Package-private lock used to take a coherent read snapshot while uploads are applying. */
+    Object dimensionLock(String world, String dimension) {
+        requireValidWorldAndDimension(world, dimension);
+        return dimensionLockFor(new DimKey(world, dimension));
+    }
+
+    private Object dimensionLockFor(DimKey dimKey) {
+        return dimLocks.computeIfAbsent(dimKey, ignored -> new Object());
     }
 
     private DimStats scanStats(String world, String dimension) {
@@ -518,11 +539,9 @@ public final class RegionStore {
                 }
                 channel.force(true);
             }
-            try {
-                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            // Crash-safe replacement requires an atomic rename; never silently fall back to a
+            // non-atomic copy/delete on filesystems that cannot provide it.
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             moved = true;
         } finally {
             if (!moved) {
