@@ -17,6 +17,8 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.function.LongSupplier;
 
 /**
  * Downloads map tiles and turns them into GPU textures. All state is owned by the client
@@ -33,6 +35,44 @@ public final class TileTextureManager {
     };
 
     public record TileKey(String world, String dimension, int rx, int rz) {
+    }
+
+    /** Downloads a tile; injectable so state transitions can be tested without a server. */
+    interface TileFetcher {
+        MapApiClient.TileResult fetch(TileKey key, String etag);
+    }
+
+    /** Creates and releases GPU textures; injectable so tests avoid the game client. */
+    interface TileFactory {
+        Identifier create(byte[] png);
+
+        void release(Identifier identifier);
+    }
+
+    private static final class MinecraftTileFactory implements TileFactory {
+        private int textureCounter;
+
+        @Override
+        public Identifier create(byte[] png) {
+            TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+            Identifier identifier = Identifier.fromNamespaceAndPath(
+                    MultiplayerMapClient.MOD_ID, "tile/" + (++textureCounter));
+            try {
+                String base64 = Base64.getEncoder().encodeToString(png);
+                textureManager.registerProvider(identifier, new Base64TextureProvider2d(base64));
+                // Force immediate upload on the client thread so bad PNGs fail here, not during rendering.
+                textureManager.getTexture(identifier);
+                return identifier;
+            } catch (RuntimeException e) {
+                textureManager.release(identifier);
+                throw e;
+            }
+        }
+
+        @Override
+        public void release(Identifier identifier) {
+            Minecraft.getInstance().getTextureManager().release(identifier);
+        }
     }
 
     private enum State {
@@ -59,10 +99,25 @@ public final class TileTextureManager {
 
     private final MapClient client;
     private final LinkedHashMap<TileKey, Entry> entries = new LinkedHashMap<>();
-    private int textureCounter;
+    private final Executor workExecutor;
+    private final Executor callbackExecutor;
+    private final LongSupplier clock;
+    private final TileFetcher fetcher;
+    private final TileFactory textures;
 
     public TileTextureManager(MapClient client) {
+        this(client, client.executor(), task -> Minecraft.getInstance().execute(task),
+                System::currentTimeMillis, null, new MinecraftTileFactory());
+    }
+
+    TileTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,
+                       LongSupplier clock, TileFetcher fetcher, TileFactory textures) {
         this.client = client;
+        this.workExecutor = workExecutor;
+        this.callbackExecutor = callbackExecutor;
+        this.clock = clock;
+        this.fetcher = fetcher;
+        this.textures = textures;
     }
 
     /**
@@ -129,23 +184,26 @@ public final class TileTextureManager {
 
     private void release(Entry entry) {
         if (entry.textureId != null) {
-            Minecraft.getInstance().getTextureManager().release(entry.textureId);
+            textures.release(entry.textureId);
             entry.textureId = null;
         }
     }
 
     private void startFetch(Entry entry, String etag, long nowMillis) {
         MapApiClient api = client.api();
-        if (api == null) {
+        if (fetcher == null && api == null) {
             return;
         }
         long generation = client.generation();
         entry.inFlight = true;
         TileKey key = entry.key;
-        Minecraft minecraft = Minecraft.getInstance();
-        client.executor().execute(() -> {
+        TileFetcher fetch = fetcher != null
+                ? fetcher
+                : (tileKey, tileEtag) -> api.fetchTile(tileKey.world(), tileKey.dimension(),
+                        tileKey.rx(), tileKey.rz(), tileEtag);
+        workExecutor.execute(() -> {
             try {
-                MapApiClient.TileResult result = api.fetchTile(key.world(), key.dimension(), key.rx(), key.rz(), etag);
+                MapApiClient.TileResult result = fetch.fetch(key, etag);
                 if (result.status() == 200) {
                     validateTilePng(result.png());
                     // Decode fully on the worker thread before this tile can replace a known-good
@@ -153,17 +211,17 @@ public final class TileTextureManager {
                     // of throwing, so a header-only check is not enough.
                     validateTileImage(result.png());
                 }
-                minecraft.execute(() -> applyResult(key, entry, generation, result));
+                callbackExecutor.execute(() -> applyResult(key, entry, generation, result));
             } catch (RuntimeException e) {
                 String message = e instanceof MapApiClient.ApiException
                         ? e.getMessage() : "Map tile download failed.";
                 if (!(e instanceof MapApiClient.ApiException)) {
                     LOGGER.debug("Tile request failed for {}", key, e);
                 }
-                minecraft.execute(() -> applyFailure(key, entry, generation, message, e));
+                callbackExecutor.execute(() -> applyFailure(key, entry, generation, message, e));
             } catch (Throwable t) {
                 LOGGER.error("Unexpected tile download error for {}", key, t);
-                minecraft.execute(() -> applyFailure(key, entry, generation, "Map tile download failed.", t));
+                callbackExecutor.execute(() -> applyFailure(key, entry, generation, "Map tile download failed.", t));
             }
         });
     }
@@ -172,7 +230,7 @@ public final class TileTextureManager {
         if (client.generation() != generation || entries.get(key) != entry) {
             return;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.getAsLong();
         entry.inFlight = false;
         if (result.status() == 304) {
             if (entry.state == State.LOADED) {
@@ -190,17 +248,10 @@ public final class TileTextureManager {
             return;
         }
 
-        Minecraft minecraft = Minecraft.getInstance();
-        TextureManager textureManager = minecraft.getTextureManager();
-        Identifier identifier = Identifier.fromNamespaceAndPath(
-                MultiplayerMapClient.MOD_ID, "tile/" + (++textureCounter));
+        Identifier identifier;
         try {
-            String base64 = Base64.getEncoder().encodeToString(result.png());
-            textureManager.registerProvider(identifier, new Base64TextureProvider2d(base64));
-            // Force immediate upload on the client thread so bad PNGs fail here, not during rendering.
-            textureManager.getTexture(identifier);
+            identifier = textures.create(result.png());
         } catch (RuntimeException e) {
-            textureManager.release(identifier);
             LOGGER.warn("Could not create tile texture for {}", key, e);
             entry.failures++;
             entry.nextAttemptAt = now + retryDelay(entry.failures);
@@ -219,7 +270,7 @@ public final class TileTextureManager {
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
         if (old != null) {
-            textureManager.release(old);
+            textures.release(old);
         }
         client.clearError();
         evictIfNeeded();
@@ -229,7 +280,7 @@ public final class TileTextureManager {
         if (client.generation() != generation || entries.get(key) != entry) {
             return;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.getAsLong();
         entry.inFlight = false;
         entry.failures++;
         int status = cause instanceof MapApiClient.ApiException apiException ? apiException.statusCode() : 0;
