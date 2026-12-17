@@ -14,17 +14,20 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 
 /**
  * Full-screen shared world map. Pan by dragging or with WASD/arrow keys, zoom with the
- * mouse wheel, and switch dimensions with the dimension button.
+ * mouse wheel, switch dimensions with the dimension button, and pick another world on the
+ * same map server with the world button. Opens on the player's current world and dimension.
  */
 public final class MapScreen extends Screen {
     private static final double WORLD_LIMIT = 30_000_000.0;
     private static final double PAN_STEP_PIXELS = 72.0;
+    private static final String DEFAULT_DIMENSION = "minecraft:overworld";
 
     private final MapClient mapClient;
 
@@ -34,6 +37,7 @@ public final class MapScreen extends Screen {
     private String selectedWorld = "";
     private String selectedDimension = "";
     private boolean centeredOnPlayer;
+    private int topButtonWidth = 80;
 
     private boolean draggingMap;
     private double dragLastX;
@@ -41,6 +45,8 @@ public final class MapScreen extends Screen {
 
     private final List<MapApiClient.MetaDimension> serverDimensions = new ArrayList<>();
     private final List<String> dimensionChoices = new ArrayList<>();
+    private final List<MapApiClient.WorldSummary> serverWorlds = new ArrayList<>();
+    private Button worldButton;
     private Button dimensionButton;
     private int metaTicks;
 
@@ -55,8 +61,7 @@ public final class MapScreen extends Screen {
             selectedWorld = mapClient.currentWorldKey();
         }
         if (selectedDimension.isEmpty()) {
-            String current = mapClient.currentDimensionKey();
-            selectedDimension = current.isEmpty() ? "minecraft:overworld" : current;
+            selectedDimension = defaultDimension(mapClient.currentDimensionKey());
         }
         if (!centeredOnPlayer && minecraft.player != null) {
             centerX = minecraft.player.getX();
@@ -67,13 +72,14 @@ public final class MapScreen extends Screen {
         rebuildDimensionChoices();
 
         int gap = 4;
-        int count = 5;
+        int count = 6;
         int available = Math.max(count * 44, this.width - 16);
         int buttonWidth = Math.min(112, (available - gap * (count - 1)) / count);
         int totalWidth = buttonWidth * count + gap * (count - 1);
         int startX = Math.max(4, (this.width - totalWidth) / 2);
         int y = 7;
         int x = startX;
+        topButtonWidth = buttonWidth;
 
         addRenderableWidget(Button.builder(Component.literal("Settings"), button -> minecraft.gui.setScreen(new MapConfigScreen(this, mapClient)))
                 .bounds(x, y, buttonWidth, 20)
@@ -89,13 +95,20 @@ public final class MapScreen extends Screen {
 
         addRenderableWidget(Button.builder(Component.literal("Center"), button -> centerOnPlayer())
                 .bounds(x, y, buttonWidth, 20)
-                .tooltip(Component.literal("Jump to your player (and current dimension)"))
+                .tooltip(Component.literal("Jump to your player in your current world and dimension"))
                 .build());
+        x += buttonWidth + gap;
+
+        worldButton = Button.builder(Component.literal(worldButtonLabel()), button -> openWorldPicker())
+                .bounds(x, y, buttonWidth, 20)
+                .tooltip(Component.literal("Choose which world map to view on the server"))
+                .build();
+        addRenderableWidget(worldButton);
         x += buttonWidth + gap;
 
         dimensionButton = Button.builder(Component.literal(buttonDimensionLabel()), button -> cycleDimension())
                 .bounds(x, y, buttonWidth, 20)
-                .tooltip(Component.literal("Click to cycle through dimensions known on the map server"))
+                .tooltip(Component.literal("Click to cycle through dimensions known on the map server for this world"))
                 .build();
         addRenderableWidget(dimensionButton);
         x += buttonWidth + gap;
@@ -103,39 +116,182 @@ public final class MapScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("Refresh"), button -> {
                     mapClient.tiles().markAllForRefresh();
                     requestDimensions();
+                    requestWorlds();
                 })
                 .bounds(x, y, buttonWidth, 20)
-                .tooltip(Component.literal("Re-check visible map tiles and dimensions on the server"))
+                .tooltip(Component.literal("Re-check visible map tiles, worlds and dimensions on the server"))
                 .build());
 
         // Returning from a child screen must not leave a button focused (and its tooltip
         // floating over the map).
         clearFocus();
         requestDimensions();
+        requestWorlds();
+    }
+
+    static String defaultDimension(String currentDimension) {
+        return currentDimension == null || currentDimension.isEmpty() ? DEFAULT_DIMENSION : currentDimension;
+    }
+
+    /**
+     * Picks the dimension to show after metadata arrives. The player's current dimension is the
+     * default for the current world (even before it has uploaded chunks), while an explicit
+     * uploaded dimension the user cycled to is preserved. For other worlds the preferred
+     * dimension is used if available, otherwise overworld/first available.
+     */
+    static String chooseDimension(boolean viewingCurrentWorld, String currentDimension,
+                                  String selectedDimension, List<String> serverDimensions) {
+        String current = currentDimension == null ? "" : currentDimension;
+        String selected = selectedDimension == null ? "" : selectedDimension;
+        if (viewingCurrentWorld && !current.isEmpty()
+                && (selected.isEmpty() || selected.equals(current) || !serverDimensions.contains(selected))) {
+            if (selected.isEmpty() || !serverDimensions.contains(selected)) {
+                return current;
+            }
+        }
+        if (!selected.isEmpty() && (serverDimensions.contains(selected)
+                || (viewingCurrentWorld && selected.equals(current)))) {
+            return selected;
+        }
+        if (!selected.isEmpty() && serverDimensions.isEmpty() && !viewingCurrentWorld) {
+            return selected;
+        }
+        if (serverDimensions.contains(DEFAULT_DIMENSION)) {
+            return DEFAULT_DIMENSION;
+        }
+        if (!serverDimensions.isEmpty()) {
+            return serverDimensions.get(0);
+        }
+        if (!current.isEmpty() && viewingCurrentWorld) {
+            return current;
+        }
+        return selected.isEmpty() ? DEFAULT_DIMENSION : selected;
+    }
+
+    static String friendlyWorldName(String world) {
+        if (world == null) {
+            return "";
+        }
+        String value = world;
+        if (value.length() > 17) {
+            String suffix = value.substring(value.length() - 17);
+            if (suffix.charAt(0) == '-' && suffix.substring(1).matches("[0-9a-f]{16}")) {
+                value = value.substring(0, value.length() - 17);
+            }
+        }
+        return value.isEmpty() ? world : value;
+    }
+
+    private String worldButtonLabel() {
+        String name = friendlyWorldName(selectedWorld);
+        if (name.isEmpty()) {
+            return "World";
+        }
+        int maxWidth = Math.max(20, topButtonWidth - 8);
+        if (font != null && font.width(name) > maxWidth) {
+            String suffix = "...";
+            int end = name.length();
+            while (end > 1 && font.width(name.substring(0, end) + suffix) > maxWidth) {
+                end--;
+            }
+            name = name.substring(0, end) + suffix;
+        }
+        return name;
+    }
+
+    private void updateWidgetLabels() {
+        if (worldButton != null) {
+            worldButton.setMessage(Component.literal(worldButtonLabel()));
+        }
+        if (dimensionButton != null) {
+            dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
+        }
+    }
+
+    private void openWorldPicker() {
+        LinkedHashMap<String, MapApiClient.WorldSummary> byWorld = new LinkedHashMap<>();
+        String currentWorld = mapClient.currentWorldKey();
+        if (!currentWorld.isEmpty()) {
+            byWorld.put(currentWorld, new MapApiClient.WorldSummary(currentWorld, List.of()));
+        }
+        for (MapApiClient.WorldSummary summary : serverWorlds) {
+            if (summary.world() != null && !summary.world().isEmpty()) {
+                byWorld.put(summary.world(), summary);
+            }
+        }
+        if (!selectedWorld.isEmpty() && !byWorld.containsKey(selectedWorld)) {
+            byWorld.put(selectedWorld, new MapApiClient.WorldSummary(selectedWorld, List.of()));
+        }
+        minecraft.gui.setScreen(new WorldPickerScreen(this, mapClient, List.copyOf(byWorld.values()), selectedWorld));
+    }
+
+    /** Called by the world picker before returning to the map screen. */
+    void selectWorld(String world) {
+        if (world == null || world.isEmpty() || world.equals(selectedWorld)) {
+            return;
+        }
+        selectedWorld = world;
+        String currentWorld = mapClient.currentWorldKey();
+        String currentDimension = mapClient.currentDimensionKey();
+        if (world.equals(currentWorld) && !currentDimension.isEmpty()) {
+            selectedDimension = currentDimension;
+        } else if (!currentDimension.isEmpty()) {
+            // Prefer the player's current dimension if the chosen world has it uploaded; the
+            // metadata callback falls back to overworld/first available otherwise.
+            selectedDimension = currentDimension;
+        }
+        serverDimensions.clear();
+        rebuildDimensionChoices();
+        updateWidgetLabels();
+        if (minecraft.gui.screen() == this) {
+            requestDimensions();
+            requestWorlds();
+        }
+    }
+
+    private void requestWorlds() {
+        if (!mapClient.isConfigured()) {
+            return;
+        }
+        mapClient.requestWorlds(worlds -> {
+            if (minecraft.gui.screen() != this) {
+                return;
+            }
+            serverWorlds.clear();
+            serverWorlds.addAll(worlds);
+            updateWidgetLabels();
+        });
     }
 
     private void requestDimensions() {
         if (!mapClient.isConfigured() || selectedWorld.isEmpty()) {
             return;
         }
-        mapClient.requestDimensions(dimensions -> {
-            if (minecraft.gui.screen() != this) {
+        final String requestedWorld = selectedWorld;
+        mapClient.requestDimensions(requestedWorld, dimensions -> {
+            if (minecraft.gui.screen() != this || !requestedWorld.equals(selectedWorld)) {
                 return;
             }
             serverDimensions.clear();
             serverDimensions.addAll(dimensions);
-            rebuildDimensionChoices();
-            if (dimensionButton != null) {
-                dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
+            List<String> uploaded = new ArrayList<>(serverDimensions.size());
+            for (MapApiClient.MetaDimension dimension : serverDimensions) {
+                uploaded.add(dimension.dimension());
             }
+            selectedDimension = chooseDimension(selectedWorld.equals(mapClient.currentWorldKey()),
+                    mapClient.currentDimensionKey(), selectedDimension, uploaded);
+            rebuildDimensionChoices();
+            updateWidgetLabels();
         });
     }
 
     private void rebuildDimensionChoices() {
         LinkedHashSet<String> choices = new LinkedHashSet<>();
-        String current = mapClient.currentDimensionKey();
-        if (!current.isEmpty()) {
-            choices.add(current);
+        if (selectedWorld.equals(mapClient.currentWorldKey())) {
+            String current = mapClient.currentDimensionKey();
+            if (!current.isEmpty()) {
+                choices.add(current);
+            }
         }
         if (!selectedDimension.isEmpty()) {
             choices.add(selectedDimension);
@@ -174,12 +330,23 @@ public final class MapScreen extends Screen {
         }
         centerX = minecraft.player.getX();
         centerZ = minecraft.player.getZ();
-        String current = mapClient.currentDimensionKey();
-        if (!current.isEmpty() && dimensionChoices.contains(current)) {
-            selectedDimension = current;
-            if (dimensionButton != null) {
-                dimensionButton.setMessage(Component.literal(buttonDimensionLabel()));
-            }
+        boolean changed = false;
+        String currentWorld = mapClient.currentWorldKey();
+        String currentDimension = mapClient.currentDimensionKey();
+        if (!currentWorld.isEmpty() && !currentWorld.equals(selectedWorld)) {
+            selectedWorld = currentWorld;
+            changed = true;
+        }
+        if (!currentDimension.isEmpty() && !currentDimension.equals(selectedDimension)) {
+            selectedDimension = currentDimension;
+            changed = true;
+        }
+        rebuildDimensionChoices();
+        updateWidgetLabels();
+        if (changed) {
+            serverDimensions.clear();
+            requestDimensions();
+            requestWorlds();
         }
     }
 
@@ -190,6 +357,7 @@ public final class MapScreen extends Screen {
         if (metaTicks >= 200) {
             metaTicks = 0;
             requestDimensions();
+            requestWorlds();
         }
     }
 
@@ -382,10 +550,11 @@ public final class MapScreen extends Screen {
     private void drawBottomBar(GuiGraphicsExtractor graphics, int bottomBarHeight) {
         Font font = minecraft.font;
         int textY = height - 13;
-        String left = String.format(Locale.ROOT, "X %.0f  Z %.0f  |  Chunk %d, %d  |  %s  |  Zoom %.2fx",
+        String left = String.format(Locale.ROOT, "X %.0f  Z %.0f  |  Chunk %d, %d  |  %s / %s  |  Zoom %.2fx",
                 centerX, centerZ,
                 MapMath.blockToChunk((int) Math.floor(centerX)),
                 MapMath.blockToChunk((int) Math.floor(centerZ)),
+                selectedWorld.isEmpty() ? "World" : friendlyWorldName(selectedWorld),
                 MapRenderUtil.dimensionShortName(selectedDimension), pixelsPerBlock);
         graphics.text(font, MapRenderUtil.fitText(font, left, width - 16), 8, textY, 0xFFD8E0E8, false);
 

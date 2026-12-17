@@ -213,6 +213,12 @@ class MapApiClientTest {
             case "/api/v1/meta" -> respond(exchange, 200, "application/json",
                     "{\"ok\":true,\"world\":\"w\",\"dimensions\":[{\"dimension\":\"minecraft:overworld\","
                             + "\"chunks\":12,\"regions\":2,\"lastUpdatedAt\":4321}]}");
+            case "/api/v1/worlds" -> respond(exchange, 200, "application/json",
+                    "{\"ok\":true,\"serverTime\":7777,\"worlds\":["
+                            + "{\"world\":\"play.example.org-0123456789abcdef\",\"dimensions\":["
+                            + "{\"dimension\":\"minecraft:overworld\",\"chunks\":12,\"regions\":2,\"lastUpdatedAt\":4321},"
+                            + "{\"dimension\":\"minecraft:the_nether\",\"chunks\":3,\"regions\":1,\"lastUpdatedAt\":5000}]},"
+                            + "{\"world\":\"singleplayer-world-abcdef0123456789\",\"dimensions\":[]}]}");
             default -> respond(exchange, 404, "application/json", "{\"ok\":false,\"error\":\"Not found\"}");
         }
     }
@@ -307,6 +313,24 @@ class MapApiClientTest {
         assertEquals(12, dim.chunks());
         assertEquals(2, dim.regions());
         assertEquals(4321, dim.lastUpdatedAt());
+    }
+
+    @Test
+    void worldsParsesEveryWorldAndItsDimensions() {
+        MapApiClient client = new MapApiClient(config(base));
+        MapApiClient.WorldsResult result = client.worlds();
+        assertEquals(7777, result.serverTime());
+        assertEquals(2, result.worlds().size());
+        MapApiClient.WorldSummary first = result.worlds().get(0);
+        assertEquals("play.example.org-0123456789abcdef", first.world());
+        assertEquals(2, first.dimensions().size());
+        assertEquals("minecraft:overworld", first.dimensions().get(0).dimension());
+        assertEquals(12, first.dimensions().get(0).chunks());
+        assertEquals("minecraft:the_nether", first.dimensions().get(1).dimension());
+        assertEquals(5000, first.dimensions().get(1).lastUpdatedAt());
+        MapApiClient.WorldSummary second = result.worlds().get(1);
+        assertEquals("singleplayer-world-abcdef0123456789", second.world());
+        assertTrue(second.dimensions().isEmpty());
     }
 
     @Test

@@ -295,10 +295,14 @@ public final class MapClient {
 
     /** Asynchronously loads dimensions known to the map server for the current world. */
     public void requestDimensions(Consumer<List<MapApiClient.MetaDimension>> callback) {
+        requestDimensions(currentWorldKey, callback);
+    }
+
+    /** Asynchronously loads dimensions known to the map server for a specific world. */
+    public void requestDimensions(String world, Consumer<List<MapApiClient.MetaDimension>> callback) {
         MapApiClient client = api;
-        String world = currentWorldKey;
         long gen = generation.get();
-        if (client == null || world.isEmpty()) {
+        if (client == null || world == null || world.isEmpty()) {
             callback.accept(List.of());
             return;
         }
@@ -322,6 +326,39 @@ public final class MapClient {
                 if (generation.get() == gen) {
                     // A successful metadata refresh clears only the metadata error, not an
                     // unrelated upload or tile error banner.
+                    clearDimensionError();
+                    callback.accept(result);
+                }
+            });
+        });
+    }
+
+    /** Asynchronously loads every world known to the map server (for the world picker). */
+    public void requestWorlds(Consumer<List<MapApiClient.WorldSummary>> callback) {
+        MapApiClient client = api;
+        long gen = generation.get();
+        if (client == null) {
+            callback.accept(List.of());
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        executor.execute(() -> {
+            List<MapApiClient.WorldSummary> worlds;
+            try {
+                worlds = client.worlds().worlds();
+            } catch (RuntimeException e) {
+                worlds = List.of();
+                String message = e.getMessage() == null ? "Could not load map worlds." : e.getMessage();
+                minecraft.execute(() -> {
+                    if (generation.get() == gen) {
+                        reportDimensionError(message);
+                    }
+                });
+                return;
+            }
+            List<MapApiClient.WorldSummary> result = worlds;
+            minecraft.execute(() -> {
+                if (generation.get() == gen) {
                     clearDimensionError();
                     callback.accept(result);
                 }
