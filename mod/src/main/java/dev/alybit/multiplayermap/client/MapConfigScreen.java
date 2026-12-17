@@ -215,6 +215,7 @@ public final class MapConfigScreen extends Screen {
         final int requestId = ++testSerial;
         final String testedUrl = working.serverUrl;
         final String testedPassword = working.password;
+        final boolean testedInsecureHttp = working.allowInsecureHttp;
         testButton.active = false;
         testButton.setMessage(Component.literal("Testing..."));
         setStatus(true, "Testing connection...");
@@ -228,8 +229,8 @@ public final class MapConfigScreen extends Screen {
                 testButton.active = true;
                 testButton.setMessage(Component.literal("Test Connection"));
             }
-            boolean stillMatches = normalizeUrlForCompare(serverField.getValue()).equals(testedUrl)
-                    && passwordField.getValue().equals(testedPassword);
+            boolean stillMatches = connectionTestStillMatches(serverField.getValue(), passwordField.getValue(),
+                    working.allowInsecureHttp, testedUrl, testedPassword, testedInsecureHttp);
             if (!stillMatches) {
                 // The URL or password was edited while the request was in flight; the result
                 // describes values that are no longer in the fields.
@@ -238,6 +239,16 @@ public final class MapConfigScreen extends Screen {
             }
             setStatus(success, message);
         });
+    }
+
+    static boolean connectionTestStillMatches(String currentUrl, String currentPassword,
+                                               boolean currentAllowInsecureHttp, String testedUrl,
+                                               String testedPassword, boolean testedAllowInsecureHttp) {
+        boolean urlMatches = normalizeUrlForCompare(currentUrl).equals(normalizeUrlForCompare(testedUrl));
+        boolean passwordMatches = currentPassword == null
+                ? testedPassword == null
+                : currentPassword.equals(testedPassword);
+        return urlMatches && passwordMatches && currentAllowInsecureHttp == testedAllowInsecureHttp;
     }
 
     private static String normalizeUrlForCompare(String value) {

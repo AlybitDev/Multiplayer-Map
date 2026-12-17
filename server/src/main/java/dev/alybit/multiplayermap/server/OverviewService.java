@@ -11,9 +11,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Semaphore;
 
 /**
  * Builds a small overview image of the whole explored bounding box for a dimension. The web
@@ -35,8 +40,14 @@ final class OverviewService {
     private final Map<Key, Overview> cache;
     private final Runnable afterBuildHook;
     private final Runnable beforeSnapshotHook;
-    /** Per-dimension build revision bumped by invalidation; prevents caching stale builds. */
+    private final Runnable duringSnapshotHook;
+    /** Per-dimension build revision; only present while a build for that dimension is active. */
     private final Map<Key, Long> revisions = new HashMap<>();
+    private final Set<Key> activeBuilds = new HashSet<>();
+    /** Single-flight builds: concurrent cache misses for one dimension share one build. */
+    private final Map<Key, CompletableFuture<Overview>> inFlightBuilds = new HashMap<>();
+    /** Bound simultaneous heavy builds so far-zoom viewing cannot starve the HTTP worker pool. */
+    private final Semaphore buildPermit = new Semaphore(1, true);
 
     OverviewService(RegionStore store, int cacheSize) {
         this(store, cacheSize, () -> {
@@ -48,13 +59,21 @@ final class OverviewService {
         });
     }
 
-    /** Package-private test seams for deterministic build/invalidation interleavings. */
     OverviewService(RegionStore store, int cacheSize, Runnable afterBuildHook, Runnable beforeSnapshotHook) {
+        this(store, cacheSize, afterBuildHook, beforeSnapshotHook, () -> {
+        });
+    }
+
+    /** Package-private test seams for deterministic build/invalidation interleavings. */
+    OverviewService(RegionStore store, int cacheSize, Runnable afterBuildHook, Runnable beforeSnapshotHook,
+                    Runnable duringSnapshotHook) {
         this.store = store;
         this.afterBuildHook = afterBuildHook == null ? () -> {
         } : afterBuildHook;
         this.beforeSnapshotHook = beforeSnapshotHook == null ? () -> {
         } : beforeSnapshotHook;
+        this.duringSnapshotHook = duringSnapshotHook == null ? () -> {
+        } : duringSnapshotHook;
         this.cache = new LinkedHashMap<>(8, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<Key, Overview> eldest) {
@@ -66,36 +85,94 @@ final class OverviewService {
     /** Returns {@code null} when the dimension has no stored chunks. */
     Overview getOverview(String world, String dimension) {
         Key key = new Key(world, dimension);
-        long startRevision;
+        CompletableFuture<Overview> future;
+        boolean builder = false;
+        long startRevision = 0L;
         synchronized (cache) {
             Overview cached = cache.get(key);
             if (cached != null) {
                 return cached;
             }
-            startRevision = revisions.getOrDefault(key, 0L);
+            future = inFlightBuilds.get(key);
+            if (future == null) {
+                future = new CompletableFuture<>();
+                inFlightBuilds.put(key, future);
+                builder = true;
+                activeBuilds.add(key);
+                startRevision = revisions.getOrDefault(key, 0L);
+            }
         }
-        Overview built = buildOverview(world, dimension);
-        if (built == null) {
-            return null;
+        if (!builder) {
+            return awaitOverview(future);
         }
-        afterBuildHook.run();
+
+        Overview built = null;
+        try {
+            buildPermit.acquireUninterruptibly();
+            try {
+                built = buildOverview(world, dimension);
+                afterBuildHook.run();
+            } finally {
+                buildPermit.release();
+            }
+        } catch (RuntimeException | Error e) {
+            synchronized (cache) {
+                finishBuildLocked(key);
+                inFlightBuilds.remove(key, future);
+            }
+            future.completeExceptionally(e);
+            throw e;
+        }
         synchronized (cache) {
-            Overview existing = cache.get(key);
-            if (existing != null) {
-                return existing;
-            }
-            if (revisions.getOrDefault(key, 0L) == startRevision) {
-                cache.put(key, built);
+            boolean current = revisions.getOrDefault(key, 0L) == startRevision;
+            finishBuildLocked(key);
+            inFlightBuilds.remove(key, future);
+            if (current) {
+                Overview existing = cache.get(key);
+                if (existing != null) {
+                    built = existing;
+                } else if (built != null) {
+                    cache.put(key, built);
+                }
             }
         }
+        future.complete(built);
         return built;
+    }
+
+    private void finishBuildLocked(Key key) {
+        activeBuilds.remove(key);
+        revisions.remove(key);
+    }
+
+    private static Overview awaitOverview(CompletableFuture<Overview> future) {
+        try {
+            return future.join();
+        } catch (CompletionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw e;
+        }
     }
 
     void invalidate(String world, String dimension) {
         Key key = new Key(world, dimension);
         synchronized (cache) {
             cache.remove(key);
-            revisions.merge(key, 1L, Long::sum);
+            if (activeBuilds.contains(key)) {
+                revisions.merge(key, 1L, Long::sum);
+            }
+        }
+    }
+
+    int activeRevisionCountForTest() {
+        synchronized (cache) {
+            return revisions.size();
         }
     }
 
@@ -125,6 +202,7 @@ final class OverviewService {
             maxBlockZ = ((long) stats.maxChunkZ() + 1L) * Protocol.CHUNK_BLOCKS;
             long widthBlocks = Math.max(1L, maxBlockX - minBlockX);
             long heightBlocks = Math.max(1L, maxBlockZ - minBlockZ);
+            duringSnapshotHook.run();
 
             if (widthBlocks >= heightBlocks) {
                 widthPx = MAX_DIMENSION;

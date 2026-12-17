@@ -19,6 +19,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +40,7 @@ class ChunkSyncManagerTest {
     private final AtomicLong clock = new AtomicLong(T);
     private final AtomicInteger ingestHits = new AtomicInteger();
     private final AtomicInteger ingestStatus = new AtomicInteger(200);
+    private final AtomicBoolean ingestMalformed = new AtomicBoolean(false);
     private final AtomicReference<String> freshnessBody = new AtomicReference<>();
     private MapClient client;
     private ChunkSyncManager sync;
@@ -76,6 +78,8 @@ class ChunkSyncManagerTest {
             }
             if (ingestStatus.get() == 413) {
                 respond(exchange, 413, "{\"ok\":false,\"error\":\"Request body too large\"}");
+            } else if (ingestMalformed.get()) {
+                respond(exchange, 200, "{not valid json");
             } else {
                 respond(exchange, 200, "{\"ok\":true,\"accepted\":" + chunks
                         + ",\"rejected\":0,\"staleAfterSeconds\":1800,\"serverTime\":5000}");
@@ -232,6 +236,35 @@ class ChunkSyncManagerTest {
 
         assertEquals(0, ingestHits.get());
         assertEquals(0, sync.uploadQueueSizeForTest());
+    }
+
+    @Test
+    void unreadableIngestBodyPreservesClockAndStaleAfter() {
+        ChunkSnapshot a = snapshot(0, 0, "aaaaaaaaaaaaaaaa");
+        trackAndCapture(0, 0, a, T);
+        refreshFreshness(T);
+        assertEquals(1800, client.serverStaleAfterSeconds());
+        long expectedOffset = 5000L - T;
+        assertEquals(expectedOffset, client.serverClockOffsetMs());
+
+        sync.decideAndEnqueue(T);
+        ingestMalformed.set(true);
+        sync.pumpUpload(client.api(), T);
+        long completion = T + 1_000L;
+        clock.set(completion);
+        work.runAll();
+
+        assertEquals(1, ingestHits.get());
+        assertEquals(1800, client.serverStaleAfterSeconds(), "fallback zeros must not reset stale-after");
+        assertEquals(expectedOffset, client.serverClockOffsetMs(), "fallback zeros must not reset clock offset");
+        MapApiClient.ServerChunk acknowledged = sync.regionChunkForTest(0, 0, 0, 0);
+        assertNotNull(acknowledged);
+        assertEquals(a.hash(), acknowledged.hash());
+        assertEquals(completion + expectedOffset, acknowledged.updatedAt());
+
+        sync.decideAndEnqueue(completion);
+        assertEquals(0, sync.uploadQueueSizeForTest(),
+                "an acknowledged unchanged chunk must not be requeued before its next check");
     }
 
     @Test

@@ -281,15 +281,14 @@ public final class MapClient {
         IntegratedServer singleplayer = minecraft.getSingleplayerServer();
         if (singleplayer != null) {
             String levelName = singleplayer.getWorldData().getLevelName();
-            Path serverDir = singleplayer.getServerDirectory();
-            String folder = serverDir != null && serverDir.getFileName() != null
-                    ? serverDir.getFileName().toString()
+            // Use the active level-storage save directory (not getServerDirectory(), which is the
+            // game directory in Minecraft 26.4), so distinct saves in one installation differ.
+            Path saveDir = singleplayer.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+            String folder = saveDir != null && saveDir.getFileName() != null
+                    ? saveDir.getFileName().toString()
                     : levelName;
             java.util.UUID profileId = minecraft.getUser() == null ? null : minecraft.getUser().getProfileId();
-            // The save folder is unique within a player's saves directory, and the profile UUID
-            // prevents independent players' same-named singleplayer saves from colliding.
-            String identity = "singleplayer|" + (profileId == null ? "" : profileId) + "|" + folder;
-            return MapConfig.derivedWorldId(folder, identity, "singleplayer-world");
+            return MapConfig.singleplayerWorldId(profileId, folder);
         }
         return currentWorldKey.isEmpty() ? "minecraft-server" : currentWorldKey;
     }

@@ -395,6 +395,14 @@ public final class RegionStore {
         return dimLocks.computeIfAbsent(dimKey, ignored -> new Object());
     }
 
+    int dimensionLockCountForTest() {
+        return dimLocks.size();
+    }
+
+    int statsCacheCountForTest() {
+        return statsCache.size();
+    }
+
     private DimStats scanStats(String world, String dimension) {
         Path dimDir = dimDir(world, dimension);
         if (!Files.isDirectory(dimDir)) {

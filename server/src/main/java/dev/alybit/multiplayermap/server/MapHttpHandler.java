@@ -476,11 +476,46 @@ final class MapHttpHandler implements HttpHandler {
             }
             String name = parameter.substring(0, eq).trim();
             String value = parameter.substring(eq + 1).trim();
-            if (!name.equalsIgnoreCase("charset") || value.isEmpty() || charset != null) {
+            if (!name.equalsIgnoreCase("charset") || !isValidCharsetParameter(value) || charset != null) {
                 throw new HttpException(415, "Content-Type must be application/json with an optional charset parameter", Map.of());
             }
             charset = value;
         }
+    }
+
+    /** Validates an RFC token or quoted-string value for a charset parameter. */
+    private static boolean isValidCharsetParameter(String value) {
+        if (value.isEmpty()) {
+            return false;
+        }
+        if (value.charAt(0) == '"') {
+            if (value.length() < 3 || value.charAt(value.length() - 1) != '"') {
+                return false;
+            }
+            for (int i = 1; i < value.length() - 1; i++) {
+                char c = value.charAt(i);
+                if (c == '\\') {
+                    if (i + 1 >= value.length() - 1) {
+                        return false;
+                    }
+                    i++;
+                    continue;
+                }
+                if (c == '"' || c < 0x20 || c == 0x7f) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            boolean tokenPunctuation = "!#$%&'*+-.^_`|~".indexOf(c) >= 0;
+            if (!alphanumeric && !tokenPunctuation) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private byte[] readBoundedBody(HttpExchange exchange) throws IOException {
@@ -523,6 +558,7 @@ final class MapHttpHandler implements HttpHandler {
         byte[] buffer = new byte[8192];
         while (pos < raw.length) {
             members++;
+            int headerStart = pos;
             if (raw.length - pos < 10) {
                 throw invalidGzip();
             }
@@ -553,6 +589,12 @@ final class MapHttpHandler implements HttpHandler {
             }
             if ((flags & 0x02) != 0) { // FHCRC
                 if (raw.length - pos < 2) {
+                    throw invalidGzip();
+                }
+                CRC32 headerCrc = new CRC32();
+                headerCrc.update(raw, headerStart, pos - headerStart);
+                int expectedHeaderCrc = (raw[pos] & 0xff) | ((raw[pos + 1] & 0xff) << 8);
+                if (((int) (headerCrc.getValue() & 0xffff)) != expectedHeaderCrc) {
                     throw invalidGzip();
                 }
                 pos += 2;

@@ -165,6 +165,13 @@ public final class MapConfig {
         return Validation.isValidWorldId(derived) ? derived : fallback;
     }
 
+    /** Stable singleplayer world ID from the profile UUID and the save directory's own name. */
+    public static String singleplayerWorldId(java.util.UUID profileId, String saveDirectoryName) {
+        String folder = saveDirectoryName == null ? "" : saveDirectoryName;
+        String identity = "singleplayer|" + (profileId == null ? "" : profileId) + "|" + folder;
+        return derivedWorldId(folder, identity, "singleplayer-world");
+    }
+
     public static MapConfig load(Path path) {
         MapConfig config = null;
         boolean writeFreshConfig = !Files.isRegularFile(path);

@@ -29,6 +29,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.CRC32;
 import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -355,6 +356,15 @@ class MapServerIntegrationTest {
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
         assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=", null,
                 uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=\"utf-8", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=ut f8", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        assertEquals(415, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=\"\"", null,
+                uploadBody(world, dim, 0, 0, pixels).getBytes(StandardCharsets.UTF_8)).statusCode());
+        // Quoted charset values with a closing quote remain valid.
+        assertEquals(400, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=\"utf-8\"", null,
+                "{not json".getBytes(StandardCharsets.UTF_8)).statusCode());
         // Charset parameters are allowed after the exact media type.
         assertEquals(400, post(Protocol.PATH_INGEST, PASSWORD, "application/json; charset=utf-8", null,
                 "{not json".getBytes(StandardCharsets.UTF_8)).statusCode());
@@ -447,7 +457,7 @@ class MapServerIntegrationTest {
 
     @Test
     void invalidTokenFormatsAreRejectedEvenWhenDigestMatches() throws Exception {
-        String[] malformed = {"has space", "a".repeat(257), "tab\ttoken"};
+        String[] malformed = {"has space", "a".repeat(257)}; // tab/control chars are covered directly in AuthServiceTest
         for (int i = 0; i < malformed.length; i++) {
             String token = malformed[i];
             ServerConfig configWithMatchingDigest = new ServerConfig(
@@ -580,6 +590,73 @@ class MapServerIntegrationTest {
         assertNotEquals(etag, changed.headers().firstValue("ETag").orElse(""));
         BufferedImage changedImage = ImageIO.read(new ByteArrayInputStream(changed.body()));
         assertEquals(0xff0000ff, changedImage.getRGB(500, 10));
+    }
+
+    @Test
+    void gzipHeaderChecksumIsValidatedWhenPresent() throws Exception {
+        byte[] pixels = solidPixels(0xff112233);
+        byte[] gz = gzip(uploadBody("fhcrc-good.example.org", "d:dim", 0, 0, pixels)
+                .getBytes(StandardCharsets.UTF_8));
+        byte[] header = java.util.Arrays.copyOf(gz, 10);
+        header[3] |= 0x02; // set FHCRC flag
+        CRC32 headerCrc = new CRC32();
+        headerCrc.update(header, 0, 10);
+        int crc16 = (int) (headerCrc.getValue() & 0xffff);
+        byte[] withHeaderCrc = new byte[gz.length + 2];
+        System.arraycopy(header, 0, withHeaderCrc, 0, 10);
+        withHeaderCrc[10] = (byte) (crc16 & 0xff);
+        withHeaderCrc[11] = (byte) ((crc16 >>> 8) & 0xff);
+        System.arraycopy(gz, 10, withHeaderCrc, 12, gz.length - 10);
+        assertEquals(200, postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", withHeaderCrc).statusCode());
+
+        byte[] badGz = gzip(uploadBody("fhcrc-bad.example.org", "d:dim", 0, 0, pixels)
+                .getBytes(StandardCharsets.UTF_8));
+        byte[] badHeader = java.util.Arrays.copyOf(badGz, 10);
+        badHeader[3] |= 0x02;
+        CRC32 badCrc = new CRC32();
+        badCrc.update(badHeader, 0, 10);
+        int good = (int) (badCrc.getValue() & 0xffff);
+        byte[] bad = new byte[badGz.length + 2];
+        System.arraycopy(badHeader, 0, bad, 0, 10);
+        bad[10] = (byte) ((good ^ 0xff) & 0xff);
+        bad[11] = (byte) ((good >>> 8) & 0xff);
+        System.arraycopy(badGz, 10, bad, 12, badGz.length - 10);
+        assertEquals(400, postStreaming(Protocol.PATH_INGEST, PASSWORD, "application/json", "gzip", bad).statusCode());
+        JsonNode meta = json(get(Protocol.PATH_META + "?world=" + enc("fhcrc-bad.example.org"), true));
+        assertEquals(0, meta.get("dimensions").size(), "a corrupt gzip header must not store any chunks");
+    }
+
+    @Test
+    void overviewEtagChangesWhenOnlyBoundsExpand() throws Exception {
+        String world = "overview-bounds.example.org";
+        String dim = "minecraft:overworld";
+        byte[] transparent = new byte[Protocol.CHUNK_PIXEL_BYTES];
+        assertEquals(200, upload(uploadBody(world, dim, 0, 0, transparent), false).statusCode());
+        String overviewPath = Protocol.PATH_OVERVIEW + "?world=" + enc(world) + "&dimension=" + enc(dim);
+        HttpResponse<byte[]> first = get(overviewPath, true);
+        assertEquals(200, first.statusCode());
+        String oldEtag = first.headers().firstValue("ETag").orElse("");
+        assertEquals("0", first.headers().firstValue("X-Map-Min-X").orElse(""));
+        assertEquals("16", first.headers().firstValue("X-Map-Max-X").orElse(""));
+        assertEquals("0", first.headers().firstValue("X-Map-Min-Z").orElse(""));
+        assertEquals("16", first.headers().firstValue("X-Map-Max-Z").orElse(""));
+
+        // Adding a transparent chunk at (-16,-16) keeps the bounds square and the all-transparent
+        // PNG identical (512x512), while the bounds headers change.
+        assertEquals(200, upload(uploadBody(world, dim, -16, -16, transparent), false).statusCode());
+        HttpRequest conditional = HttpRequest.newBuilder(URI.create(base + overviewPath))
+                .header("Authorization", "Bearer " + PASSWORD)
+                .header("If-None-Match", oldEtag)
+                .GET().build();
+        HttpResponse<byte[]> expanded = http.send(conditional, HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, expanded.statusCode(), "a bounds-only change must invalidate the old ETag");
+        assertNotEquals(oldEtag, expanded.headers().firstValue("ETag").orElse(""));
+        assertEquals("-256", expanded.headers().firstValue("X-Map-Min-X").orElse(""));
+        assertEquals("16", expanded.headers().firstValue("X-Map-Max-X").orElse(""));
+        assertEquals("-256", expanded.headers().firstValue("X-Map-Min-Z").orElse(""));
+        assertEquals("16", expanded.headers().firstValue("X-Map-Max-Z").orElse(""));
+        assertTrue(java.util.Arrays.equals(first.body(), expanded.body()),
+                "the all-transparent PNG bytes should be unchanged; only the bounds changed");
     }
 
     @Test

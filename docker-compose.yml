@@ -4,6 +4,7 @@ services:
     image: multiplayer-map-server:local
     restart: unless-stopped
     environment:
+      # In .env, single-quote the password so Compose does not interpolate '$' characters.
       MPMAP_PASSWORD: ${MPMAP_PASSWORD:?Set MPMAP_PASSWORD in .env or your shell}
       MPMAP_STALE_AFTER_MINUTES: ${MPMAP_STALE_AFTER_MINUTES:-360}
       MPMAP_RATE_LIMIT_PER_MINUTE: ${MPMAP_RATE_LIMIT_PER_MINUTE:-600}

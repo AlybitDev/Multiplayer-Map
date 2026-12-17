@@ -9,10 +9,15 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OverviewServiceTest {
     @TempDir
@@ -81,5 +86,68 @@ class OverviewServiceTest {
         assertNotNull(second);
         BufferedImage secondImage = ImageIO.read(new ByteArrayInputStream(second.png()));
         assertEquals(0xff0000ff, secondImage.getRGB(0, 0), "a post-upload GET must not reuse the old overview");
+        assertEquals(0, holder[0].activeRevisionCountForTest(), "revision entries must be released after builds");
+
+        // Invalidation without an active build must not retain a revision entry either.
+        holder[0].invalidate("w", "d:dim");
+        assertEquals(0, holder[0].activeRevisionCountForTest());
+    }
+
+    @Test
+    void uploadCannotCommitWhileOverviewSnapshotHoldsDimensionLock() throws Exception {
+        RegionStore store = new RegionStore(tempDir.resolve("snapshot-lock"), 8);
+        store.applyUpdates("w", "d:dim",
+                List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xffff0000))), 1L);
+        CountDownLatch snapshotEntered = new CountDownLatch(1);
+        CountDownLatch releaseSnapshot = new CountDownLatch(1);
+        CountDownLatch uploadCommitted = new CountDownLatch(1);
+        OverviewService service = new OverviewService(store, 4, () -> {
+        }, () -> {
+        }, () -> {
+            snapshotEntered.countDown();
+            try {
+                if (!releaseSnapshot.await(5, TimeUnit.SECONDS)) {
+                    Thread.currentThread().interrupt();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        AtomicReference<OverviewService.Overview> built = new AtomicReference<>();
+        AtomicReference<Throwable> buildError = new AtomicReference<>();
+        Thread builder = new Thread(() -> {
+            try {
+                built.set(service.getOverview("w", "d:dim"));
+            } catch (Throwable t) {
+                buildError.set(t);
+            }
+        });
+        builder.start();
+        assertTrue(snapshotEntered.await(5, TimeUnit.SECONDS), "builder should pause inside the snapshot");
+
+        Thread uploader = new Thread(() -> {
+            store.applyUpdates("w", "d:dim",
+                    List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff0000ff))), 2L);
+            uploadCommitted.countDown();
+        });
+        uploader.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (uploader.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertEquals(Thread.State.BLOCKED, uploader.getState(),
+                "same-dimension upload must block on the snapshot's dimension lock");
+        assertEquals(1, uploadCommitted.getCount(), "upload must not commit while the snapshot is paused");
+
+        releaseSnapshot.countDown();
+        uploader.join(5_000);
+        builder.join(5_000);
+        assertEquals(0, uploadCommitted.getCount(), "upload should commit after the snapshot finishes");
+        assertNull(buildError.get());
+        assertNotNull(built.get());
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(built.get().png()));
+        assertEquals(0xffff0000, image.getRGB(0, 0), "snapshot must use the pre-upload pixels");
+        assertEquals(0, service.activeRevisionCountForTest());
     }
 }

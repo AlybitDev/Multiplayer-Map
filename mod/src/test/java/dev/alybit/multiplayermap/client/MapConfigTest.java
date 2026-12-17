@@ -105,12 +105,32 @@ class MapConfigTest {
         String playerTwo = MapConfig.derivedWorldId("New World", "singleplayer|uuid-2|New World", "singleplayer-world");
         assertNotEquals(playerOne, playerTwo);
 
+        // Two saves under the same game directory and profile have distinct save directory names
+        // and must receive distinct world IDs; the same save stays stable.
+        java.util.UUID profile = java.util.UUID.fromString("00000000-0000-0000-0000-000000000001");
+        String saveA = MapConfig.singleplayerWorldId(profile, "New World");
+        String saveB = MapConfig.singleplayerWorldId(profile, "New World (1)");
+        assertEquals(saveA, MapConfig.singleplayerWorldId(profile, "New World"));
+        assertNotEquals(saveA, saveB);
+
         // Long sources that sanitize/truncate to the same prefix still get distinct IDs.
         String longOne = "a".repeat(70) + "1";
         String longTwo = "a".repeat(70) + "2";
         assertNotEquals(
                 MapConfig.derivedWorldId(longOne, longOne, "world"),
                 MapConfig.derivedWorldId(longTwo, longTwo, "world"));
+    }
+
+    @Test
+    void connectionTestResultInvalidatesWhenPolicyOrFieldsChange() {
+        assertTrue(MapConfigScreen.connectionTestStillMatches("https://map.example.com/", "pw", true,
+                "https://map.example.com", "pw", true));
+        assertFalse(MapConfigScreen.connectionTestStillMatches("https://map.example.com/", "pw", false,
+                "https://map.example.com", "pw", true), "changing the HTTP policy must invalidate the result");
+        assertFalse(MapConfigScreen.connectionTestStillMatches("https://map.example.com/", "pw2", true,
+                "https://map.example.com", "pw", true));
+        assertFalse(MapConfigScreen.connectionTestStillMatches("https://other.example.com/", "pw", true,
+                "https://map.example.com", "pw", true));
     }
 
     @Test

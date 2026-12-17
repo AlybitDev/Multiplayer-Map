@@ -41,9 +41,12 @@ Requirements: **Minecraft 26.4** (Java Edition), **Fabric Loader 0.20.1+**, **Fa
 
 ```bash
 cp .env.example .env
-# Edit .env and set a long random MPMAP_PASSWORD (printable ASCII, no spaces)
+# Edit .env and set a long random MPMAP_PASSWORD (printable ASCII, no spaces).
+# Keep the value single-quoted in .env so Compose does not interpolate '$' characters.
 docker compose up -d --build
 ```
+
+After startup, verify that the container accepted the intended password (for example by signing in to the viewer with it) before exposing the service through your HTTPS proxy. A password containing `$` must be single-quoted in `.env` (unquoted and double-quoted values are interpolated by Compose); alternatively configure `passwordSha256` with the runnable jar/config file.
 
 The map server is published on `127.0.0.1:8787` (override with `MPMAP_HOST_PORT`), stores data in the `map-data` Docker volume, and serves the web viewer at <http://localhost:8787/>. The published port is loopback-only by default; put a TLS-terminating reverse proxy in front (see below) instead of exposing the plaintext backend directly.
 
@@ -74,7 +77,7 @@ java -jar server/build/libs/multiplayer-map-server-0.1.0-all.jar --config server
 > }
 > ```
 >
-> When running behind a proxy, make sure the map server is not reachable directly (firewall / bind address; Compose binds to loopback by default) and set `trustProxy` / `MPMAP_TRUST_PROXY=true` only if the proxy overwrites `X-Forwarded-For` for every request. The mod and web viewer refuse to send the password over plain HTTP to non-localhost hosts unless you explicitly opt in (`allowInsecureHttp` in the mod config).
+> When running behind a proxy, make sure the map server is not reachable directly (firewall / bind address; Compose binds to loopback by default) and set `trustProxy` / `MPMAP_TRUST_PROXY=true` only if the proxy overwrites `X-Forwarded-For` for every request. The mod refuses to send the password over plain HTTP to non-localhost hosts unless you explicitly opt in with `allowInsecureHttp`; the web viewer has no such opt-in and always requires HTTPS for non-localhost origins.
 
 Check that it is alive: `curl http://localhost:8787/healthz`.
 
@@ -130,7 +133,7 @@ Created automatically on first launch. Edited in-game via **Settings** or with a
 | --- | --- | --- |
 | `serverUrl` | `http://localhost:8787` | Map server base URL. Non-localhost hosts must use `https://`; plain `http://` is accepted only for `localhost`/loopback unless `allowInsecureHttp` is enabled. |
 | `password` | `""` | Shared map server password (1–256 printable ASCII chars, no spaces). Stored locally; file is saved owner-readable where supported. |
-| `allowInsecureHttp` | `false` | Opt-in for sending the bearer password over plain HTTP to non-loopback hosts (for example a trusted private LAN). Not recommended. |
+| `allowInsecureHttp` | `false` | Mod-only opt-in for sending the bearer password over plain HTTP to non-loopback hosts (for example a trusted private LAN). Not recommended; the web viewer has no such opt-in. |
 | `worldIdOverride` | `""` | Optional map world key. Empty derives a hashed ID: `play.example.org_25565-<hash>` for multiplayer servers, or `<save folder>-<hash of profile UUID + save folder>` for singleplayer saves. |
 | `uploadEnabled` | `true` | When false, the map is read-only: no chunks are uploaded or refreshed. |
 | `minimapEnabled` | `true` | Show the HUD minimap. |
@@ -212,7 +215,7 @@ The requirement "if you walk in a region it needs to be sent again if it is some
 Read [SECURITY.md](SECURITY.md) for the full security model. Key points:
 
 - The password is a shared bearer secret: anyone with it can read and upload map chunks for any world on that server. Use a long random password, rotate it if leaked, and run separate server instances with distinct passwords when different groups need isolation (world IDs are client-chosen labels, not an access boundary).
-- **Use HTTPS on the internet** (TLS-terminating reverse proxy). The mod and web viewer refuse to send the password over plain HTTP to non-localhost hosts unless the mod's `allowInsecureHttp` opt-in is explicitly enabled. The mod refuses redirects and never puts the token in URLs; the web viewer sends it only in the `Authorization` header to the same origin.
+- **Use HTTPS on the internet** (TLS-terminating reverse proxy). The mod refuses to send the password over plain HTTP to non-localhost hosts unless its `allowInsecureHttp` opt-in is explicitly enabled; the web viewer has no opt-in and always requires HTTPS for non-localhost origins. The mod refuses redirects and never puts the token in URLs; the web viewer sends it only in the `Authorization` header to the same origin.
 - The mod saves the password locally in `config/multiplayermap.json` (owner-only file permissions where supported). Never commit or share that file. `.gitignore` excludes local configs, run directories, data and `.env`.
 - The server stores only a password digest, validates all input, bounds request bodies before and after gzip decompression, rate-limits per client IP, and serves the viewer with a restrictive CSP.
 - There are no accounts, per-world permissions or encryption at rest. See SECURITY.md for what is out of scope.

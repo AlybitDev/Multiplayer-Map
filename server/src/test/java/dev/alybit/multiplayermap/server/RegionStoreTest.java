@@ -102,9 +102,17 @@ class RegionStoreTest {
     @Test
     void missingDimensionStatsReturnEmptyWithoutBlockingLaterData() {
         RegionStore store = new RegionStore(tempDir.resolve("missing-dimension-data"), 8);
-        assertEquals(RegionStore.DimStats.EMPTY, store.statsFor("w", "d:missing"));
-        store.applyUpdates("w", "d:missing",
-                List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff00ff00))), 5L);
+        int initialLocks = store.dimensionLockCountForTest();
+        int initialStats = store.statsCacheCountForTest();
+        for (int i = 0; i < 5; i++) {
+            assertEquals(RegionStore.DimStats.EMPTY, store.statsFor("w", "d:missing-" + i));
+        }
+        assertEquals(initialLocks, store.dimensionLockCountForTest(),
+                "missing dimensions must not leave lock registry entries");
+        assertEquals(initialStats, store.statsCacheCountForTest(),
+                "missing dimensions must not leave stats cache entries");
+
+        store.applyUpdates("w", "d:missing", List.of(new RegionStore.ChunkUpdate(0, 0, solidPixels(0xff00ff00))), 5L);
         RegionStore.DimStats stats = store.statsFor("w", "d:missing");
         assertEquals(1, stats.chunks());
         assertEquals(1, stats.regions());

@@ -99,7 +99,7 @@ class TileTextureManagerTest {
         assertEquals(320, work.pending(), "excess lookups must not queue work for entries that cannot be retained");
 
         // Re-requesting a retained key refreshes it in place rather than evicting extra entries.
-        tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", 399, 0), 1_005_000L);
+        tiles.textureFor(new TileTextureManager.TileKey("w", "d:dim", 319, 0), 1_005_000L);
         assertEquals(320, tiles.cachedEntryCount());
         assertEquals(320, work.pending());
     }
@@ -127,6 +127,8 @@ class TileTextureManagerTest {
         TileTextureManager.TileKey extra = new TileTextureManager.TileKey("w", "d:dim", 320, 0);
         assertNull(tiles.textureFor(extra, 1_000_001L));
         assertEquals(320, tiles.cachedEntryCount());
+        assertTrue(factory.released.isEmpty(), "same-frame lookup must not evict a visible texture");
+        assertEquals(0, work.pending(), "same-frame lookup must not queue a fetch for a deferred key");
 
         // On the next frame the older tiles are protected no longer, so one can be evicted.
         assertNull(tiles.textureFor(extra, 1_000_002L));
