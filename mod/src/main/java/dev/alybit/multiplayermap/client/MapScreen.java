@@ -49,6 +49,9 @@ public final class MapScreen extends Screen {
     private Button worldButton;
     private Button dimensionButton;
     private int metaTicks;
+    private long observedGeneration = -1L;
+    private long dimensionRequestSerial;
+    private long worldRequestSerial;
 
     public MapScreen(MapClient mapClient) {
         super(Component.literal("Multiplayer Map"));
@@ -57,10 +60,19 @@ public final class MapScreen extends Screen {
 
     @Override
     protected void init() {
-        if (selectedWorld.isEmpty()) {
-            selectedWorld = mapClient.currentWorldKey();
+        long generation = mapClient.generation();
+        boolean generationChanged = observedGeneration != generation;
+        if (generationChanged) {
+            // First open or the Settings screen changed the map server/config: drop any selected
+            // world/catalog from the old server and re-establish the player's current world.
+            observedGeneration = generation;
+            serverWorlds.clear();
+            serverDimensions.clear();
+            dimensionRequestSerial++;
+            worldRequestSerial++;
         }
-        if (selectedDimension.isEmpty()) {
+        selectedWorld = initialWorldSelection(generationChanged, mapClient.currentWorldKey(), selectedWorld);
+        if (selectedDimension.isEmpty() || generationChanged) {
             selectedDimension = defaultDimension(mapClient.currentDimensionKey());
         }
         if (!centeredOnPlayer && minecraft.player != null) {
@@ -168,6 +180,43 @@ public final class MapScreen extends Screen {
         return selected.isEmpty() ? DEFAULT_DIMENSION : selected;
     }
 
+    record DimensionSelection(String world, String dimension) {
+    }
+
+    static String initialWorldSelection(boolean generationChanged, String currentWorld, String selectedWorld) {
+        String current = currentWorld == null ? "" : currentWorld;
+        if (generationChanged || selectedWorld == null || selectedWorld.isEmpty()) {
+            return current;
+        }
+        return selectedWorld;
+    }
+
+    static boolean isCurrentDimensionResponse(long requestSerial, long latestSerial,
+                                               String requestedWorld, String selectedWorld) {
+        return requestSerial == latestSerial
+                && requestedWorld != null && requestedWorld.equals(selectedWorld);
+    }
+
+    static boolean isCurrentWorldsResponse(long requestSerial, long latestSerial) {
+        return requestSerial == latestSerial;
+    }
+
+    /**
+     * Applies a dimension response only when it belongs to the latest request and current
+     * selection. Returns {@code null} for superseded responses so they cannot overwrite newer
+     * metadata or undo a dimension choice made after the newer response arrived.
+     */
+    static DimensionSelection acceptDimensionResponse(long requestSerial, long latestSerial,
+                                                       String requestedWorld, String selectedWorld,
+                                                       boolean viewingCurrentWorld, String currentDimension,
+                                                       String selectedDimension, List<String> serverDimensions) {
+        if (!isCurrentDimensionResponse(requestSerial, latestSerial, requestedWorld, selectedWorld)) {
+            return null;
+        }
+        return new DimensionSelection(selectedWorld,
+                chooseDimension(viewingCurrentWorld, currentDimension, selectedDimension, serverDimensions));
+    }
+
     static String friendlyWorldName(String world) {
         if (world == null) {
             return "";
@@ -253,8 +302,9 @@ public final class MapScreen extends Screen {
         if (!mapClient.isConfigured()) {
             return;
         }
+        final long requestSerial = ++worldRequestSerial;
         mapClient.requestWorlds(worlds -> {
-            if (minecraft.gui.screen() != this) {
+            if (minecraft.gui.screen() != this || !isCurrentWorldsResponse(requestSerial, worldRequestSerial)) {
                 return;
             }
             serverWorlds.clear();
@@ -268,18 +318,24 @@ public final class MapScreen extends Screen {
             return;
         }
         final String requestedWorld = selectedWorld;
+        final long requestSerial = ++dimensionRequestSerial;
         mapClient.requestDimensions(requestedWorld, dimensions -> {
-            if (minecraft.gui.screen() != this || !requestedWorld.equals(selectedWorld)) {
+            if (minecraft.gui.screen() != this) {
+                return;
+            }
+            List<String> uploaded = new ArrayList<>(dimensions.size());
+            for (MapApiClient.MetaDimension dimension : dimensions) {
+                uploaded.add(dimension.dimension());
+            }
+            DimensionSelection accepted = acceptDimensionResponse(requestSerial, dimensionRequestSerial,
+                    requestedWorld, selectedWorld, selectedWorld.equals(mapClient.currentWorldKey()),
+                    mapClient.currentDimensionKey(), selectedDimension, uploaded);
+            if (accepted == null) {
                 return;
             }
             serverDimensions.clear();
             serverDimensions.addAll(dimensions);
-            List<String> uploaded = new ArrayList<>(serverDimensions.size());
-            for (MapApiClient.MetaDimension dimension : serverDimensions) {
-                uploaded.add(dimension.dimension());
-            }
-            selectedDimension = chooseDimension(selectedWorld.equals(mapClient.currentWorldKey()),
-                    mapClient.currentDimensionKey(), selectedDimension, uploaded);
+            selectedDimension = accepted.dimension();
             rebuildDimensionChoices();
             updateWidgetLabels();
         });
@@ -341,10 +397,12 @@ public final class MapScreen extends Screen {
             selectedDimension = currentDimension;
             changed = true;
         }
+        if (changed) {
+            serverDimensions.clear();
+        }
         rebuildDimensionChoices();
         updateWidgetLabels();
         if (changed) {
-            serverDimensions.clear();
             requestDimensions();
             requestWorlds();
         }

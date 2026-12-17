@@ -38,6 +38,8 @@ public final class MapClient {
     private volatile String lastError = "";
     /** Errors from loading the dimension list; kept apart so a later success can clear them. */
     private volatile String dimensionError = "";
+    /** Errors from loading the server-wide world catalog; separate from selected-world metadata. */
+    private volatile String worldsError = "";
     private volatile long lastErrorAt;
     private volatile ServerInfoHolder serverInfo;
     private volatile long serverStaleAfterSeconds;
@@ -136,7 +138,10 @@ public final class MapClient {
         if (!lastError.isEmpty()) {
             return lastError;
         }
-        return dimensionError;
+        if (!dimensionError.isEmpty()) {
+            return dimensionError;
+        }
+        return worldsError;
     }
 
     public long lastErrorAt() {
@@ -151,12 +156,20 @@ public final class MapClient {
         lastErrorAt = System.currentTimeMillis();
     }
 
-    private void reportDimensionError(String message) {
+    void reportDimensionError(String message) {
         dimensionError = message == null ? "Could not load map dimensions." : message;
     }
 
-    private void clearDimensionError() {
+    void clearDimensionError() {
         dimensionError = "";
+    }
+
+    void reportWorldsError(String message) {
+        worldsError = message == null ? "Could not load map worlds." : message;
+    }
+
+    void clearWorldsError() {
+        worldsError = "";
     }
 
     public void clearError() {
@@ -236,6 +249,7 @@ public final class MapClient {
         serverClockOffsetMs = 0L;
         clearError();
         clearDimensionError();
+        clearWorldsError();
         rebuildApi();
         tiles.clear();
         sync.onWorldChanged(currentWorldKey, currentDimensionKey);
@@ -335,10 +349,19 @@ public final class MapClient {
 
     /** Asynchronously loads every world known to the map server (for the world picker). */
     public void requestWorlds(Consumer<List<MapApiClient.WorldSummary>> callback) {
+        requestWorlds(callback, null);
+    }
+
+    /**
+     * Asynchronously loads every world known to the map server. Success invokes
+     * {@code onSuccess}; failure invokes {@code onFailure} with a displayable message (if
+     * non-null). Only the worlds error is cleared on success, never a dimensions error.
+     */
+    public void requestWorlds(Consumer<List<MapApiClient.WorldSummary>> onSuccess, Consumer<String> onFailure) {
         MapApiClient client = api;
         long gen = generation.get();
         if (client == null) {
-            callback.accept(List.of());
+            onSuccess.accept(List.of());
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();
@@ -347,11 +370,13 @@ public final class MapClient {
             try {
                 worlds = client.worlds().worlds();
             } catch (RuntimeException e) {
-                worlds = List.of();
                 String message = e.getMessage() == null ? "Could not load map worlds." : e.getMessage();
                 minecraft.execute(() -> {
                     if (generation.get() == gen) {
-                        reportDimensionError(message);
+                        reportWorldsError(message);
+                        if (onFailure != null) {
+                            onFailure.accept(message);
+                        }
                     }
                 });
                 return;
@@ -359,8 +384,8 @@ public final class MapClient {
             List<MapApiClient.WorldSummary> result = worlds;
             minecraft.execute(() -> {
                 if (generation.get() == gen) {
-                    clearDimensionError();
-                    callback.accept(result);
+                    clearWorldsError();
+                    onSuccess.accept(result);
                 }
             });
         });

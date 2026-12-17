@@ -395,12 +395,26 @@ final class MapHttpHandler implements HttpHandler {
         sendBytes(exchange, 200, "image/png", overview.png(), headers);
     }
 
+    private static final int MAX_WORLDS_PAGE_SIZE = 500;
+
     private void handleWorlds(HttpExchange exchange) throws IOException {
+        Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
+        int offset = optionalQueryInt(query, "offset", 0, Integer.MAX_VALUE);
+        int limit = optionalQueryInt(query, "limit", Integer.MAX_VALUE, MAX_WORLDS_PAGE_SIZE);
+        if (query.containsKey("limit") && limit < 1) {
+            throw new HttpException(400, "limit must be between 1 and " + MAX_WORLDS_PAGE_SIZE, Map.of());
+        }
+        List<String> allWorlds = store.listWorlds();
+        int from = Math.min(offset, allWorlds.size());
+        int to = (int) Math.min(allWorlds.size(), (long) from + (long) limit);
+
         ObjectNode response = mapper.createObjectNode();
         response.put("ok", true);
         response.put("serverTime", clock.millis());
+        response.put("total", allWorlds.size());
+        response.put("offset", from);
         ArrayNode worldsArray = response.putArray("worlds");
-        for (String world : store.listWorlds()) {
+        for (String world : allWorlds.subList(from, to)) {
             ObjectNode worldNode = worldsArray.addObject();
             worldNode.put("world", world);
             ArrayNode dimensionsArray = worldNode.putArray("dimensions");
@@ -418,6 +432,18 @@ final class MapHttpHandler implements HttpHandler {
             }
         }
         sendJson(exchange, 200, response, Map.of());
+    }
+
+    private static int optionalQueryInt(Map<String, String> query, String name, int defaultValue, int maxValue) {
+        String raw = query.get(name);
+        if (raw == null) {
+            return defaultValue;
+        }
+        int value = parseInt(raw, name);
+        if (value < 0 || value > maxValue) {
+            throw new HttpException(400, name + " is outside the allowed range", Map.of());
+        }
+        return value;
     }
 
     private static void putBounds(ObjectNode dimNode, RegionStore.DimStats stats) {
