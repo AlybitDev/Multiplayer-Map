@@ -30,7 +30,7 @@ Identifiers:
 Public liveness check, not rate limited.
 
 ```json
-{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.0" }
+{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.1" }
 ```
 
 ## `GET /api/v1/info`
@@ -45,7 +45,7 @@ Returns server capabilities and the current stale-after setting. Useful for conn
   "tileSize": 256,
   "chunkPixelsPerSide": 16,
   "maxChunksPerUpload": 128,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "serverTime": 1797340817866
 }
 ```
@@ -53,6 +53,8 @@ Returns server capabilities and the current stale-after setting. Useful for conn
 ## `GET /api/v1/worlds`
 
 Lists worlds and dimensions that have stored chunks. Used by the web viewer and the mod's world picker. Optional `limit` (1–500) and `offset` (non-negative) query parameters page the catalog; `total` and `offset` in the response describe the complete catalog so clients can fetch every page without exceeding their response-size limit. Without `limit`, the full list is returned.
+
+Older server builds ignored `limit`/`offset` and returned the complete unpaginated catalog without `total`/`offset` fields. The mod accepts such a response (only on the first page) as a complete catalog so a newer mod can still connect to an older server; both pagination fields must be present or both absent.
 
 ```json
 {
