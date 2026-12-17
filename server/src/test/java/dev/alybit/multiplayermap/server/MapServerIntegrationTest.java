@@ -333,6 +333,33 @@ class MapServerIntegrationTest {
     }
 
     @Test
+    void worldsEndpointSupportsBoundedPagination() throws Exception {
+        byte[] pixels = solidPixels(0xff112233);
+        for (String world : new String[]{"world-a", "world-b", "world-c"}) {
+            assertEquals(200, upload(uploadBody(world, "d:dim", 0, 0, pixels), false).statusCode());
+        }
+
+        HttpResponse<byte[]> middle = get(Protocol.PATH_WORLDS + "?limit=1&offset=1", true);
+        assertEquals(200, middle.statusCode());
+        JsonNode middleJson = json(middle);
+        assertEquals(3, middleJson.get("total").asInt());
+        assertEquals(1, middleJson.get("offset").asInt());
+        assertEquals(1, middleJson.get("worlds").size());
+        assertEquals("world-b", middleJson.get("worlds").get(0).get("world").asText());
+
+        HttpResponse<byte[]> tail = get(Protocol.PATH_WORLDS + "?limit=2&offset=2", true);
+        assertEquals(200, tail.statusCode());
+        assertEquals(1, json(tail).get("worlds").size());
+        assertEquals("world-c", json(tail).get("worlds").get(0).get("world").asText());
+
+        assertEquals(400, get(Protocol.PATH_WORLDS + "?limit=0", true).statusCode());
+        assertEquals(400, get(Protocol.PATH_WORLDS + "?limit=501", true).statusCode());
+        assertEquals(400, get(Protocol.PATH_WORLDS + "?offset=-1", true).statusCode());
+        assertEquals(400, get(Protocol.PATH_WORLDS + "?offset=x", true).statusCode());
+        assertEquals(3, json(get(Protocol.PATH_WORLDS, true)).get("worlds").size());
+    }
+
+    @Test
     void ingestRejectsBadPayloadsWithoutStoringAnything() throws Exception {
         String world = "w";
         String dim = "d:dim";

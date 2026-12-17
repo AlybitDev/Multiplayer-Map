@@ -52,12 +52,14 @@ Returns server capabilities and the current stale-after setting. Useful for conn
 
 ## `GET /api/v1/worlds`
 
-Lists all worlds and dimensions that have stored chunks. Used by the web viewer.
+Lists worlds and dimensions that have stored chunks. Used by the web viewer and the mod's world picker. Optional `limit` (1–500) and `offset` (non-negative) query parameters page the catalog; `total` and `offset` in the response describe the complete catalog so clients can fetch every page without exceeding their response-size limit. Without `limit`, the full list is returned.
 
 ```json
 {
   "ok": true,
   "serverTime": 1797340817866,
+  "total": 1,
+  "offset": 0,
   "worlds": [
     {
       "world": "mc.example.org",

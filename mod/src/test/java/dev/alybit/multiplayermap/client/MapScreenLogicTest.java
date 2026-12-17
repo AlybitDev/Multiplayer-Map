@@ -48,6 +48,32 @@ class MapScreenLogicTest {
     }
 
     @Test
+    void supersededDimensionResponseCannotUndoNewerSelection() {
+        List<String> uploaded = List.of("minecraft:overworld", "minecraft:the_end");
+        // R2 completes and the user selects End. Then the older R1 response arrives: it must be
+        // rejected and must not replace metadata or revert the selection to Overworld.
+        MapScreen.DimensionSelection current = MapScreen.acceptDimensionResponse(2, 2, "w", "w",
+                true, "minecraft:overworld", "minecraft:the_end", uploaded);
+        assertTrue(current != null);
+        assertEquals("minecraft:the_end", current.dimension());
+        assertTrue(MapScreen.acceptDimensionResponse(1, 2, "w", "w",
+                true, "minecraft:overworld", "minecraft:the_end", List.of("minecraft:overworld")) == null);
+        // A response for another world is also rejected.
+        assertTrue(MapScreen.acceptDimensionResponse(2, 2, "other", "w",
+                true, "minecraft:overworld", "minecraft:the_end", uploaded) == null);
+    }
+
+    @Test
+    void generationChangeResetsSelectionToCurrentWorld() {
+        assertEquals("server-b", MapScreen.initialWorldSelection(true, "server-b", "server-a-0123456789abcdef"));
+        assertEquals("server-a-0123456789abcdef",
+                MapScreen.initialWorldSelection(false, "server-b", "server-a-0123456789abcdef"));
+        assertEquals("server-b", MapScreen.initialWorldSelection(false, "server-b", ""));
+        assertTrue(MapScreen.isCurrentWorldsResponse(2, 2));
+        assertFalse(MapScreen.isCurrentWorldsResponse(1, 2));
+    }
+
+    @Test
     void worldButtonShowsReadablePartOfDerivedWorldId() {
         assertEquals("play.example.org_25565", MapScreen.friendlyWorldName("play.example.org_25565-0123456789abcdef"));
         assertEquals("new_world", MapScreen.friendlyWorldName("new_world-abcdef0123456789"));

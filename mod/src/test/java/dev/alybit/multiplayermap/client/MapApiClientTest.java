@@ -38,6 +38,7 @@ class MapApiClientTest {
     private String base;
     private String redirectTargetUrl;
     private final AtomicInteger redirectTargetHits = new AtomicInteger();
+    private final AtomicInteger pagedWorldRequests = new AtomicInteger();
     private CountDownLatch stalledBodyRelease = new CountDownLatch(1);
     private CountDownLatch slowHeadersSent = new CountDownLatch(1);
     private final AtomicReference<String> lastAuth = new AtomicReference<>();
@@ -107,6 +108,18 @@ class MapApiClientTest {
         } else if (path.startsWith("/stallingest/")) {
             mode = "stallingest";
             path = path.substring("/stallingest".length());
+        } else if (path.startsWith("/paged/")) {
+            mode = "paged";
+            path = path.substring("/paged".length());
+        } else if (path.startsWith("/badworldsworld/")) {
+            mode = "badworldsworld";
+            path = path.substring("/badworldsworld".length());
+        } else if (path.startsWith("/badworldsdim/")) {
+            mode = "badworldsdim";
+            path = path.substring("/badworldsdim".length());
+        } else if (path.startsWith("/badworldsfield/")) {
+            mode = "badworldsfield";
+            path = path.substring("/badworldsfield".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -122,6 +135,56 @@ class MapApiClientTest {
             }
             case "badjson" -> {
                 respond(exchange, 200, "application/json", "{not valid json");
+                return;
+            }
+            case "paged" -> {
+                if (!path.equals("/api/v1/worlds")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                pagedWorldRequests.incrementAndGet();
+                int offset = 0;
+                int limit = 64;
+                String query = exchange.getRequestURI().getRawQuery();
+                if (query != null) {
+                    for (String part : query.split("&")) {
+                        String[] pair = part.split("=", 2);
+                        if (pair.length == 2 && pair[0].equals("offset")) {
+                            offset = Integer.parseInt(pair[1]);
+                        } else if (pair.length == 2 && pair[0].equals("limit")) {
+                            limit = Integer.parseInt(pair[1]);
+                        }
+                    }
+                }
+                int total = 130;
+                int from = Math.min(offset, total);
+                int to = Math.min(total, from + limit);
+                StringBuilder json = new StringBuilder("{\"ok\":true,\"serverTime\":8888,\"total\":")
+                        .append(total).append(",\"offset\":").append(from).append(",\"worlds\":[");
+                for (int i = from; i < to; i++) {
+                    if (i > from) {
+                        json.append(',');
+                    }
+                    json.append("{\"world\":\"world-").append(i).append("\",\"dimensions\":[]}");
+                }
+                json.append("]}");
+                respond(exchange, 200, "application/json", json.toString());
+                return;
+            }
+            case "badworldsworld" -> {
+                respond(exchange, 200, "application/json",
+                        "{\"ok\":true,\"serverTime\":1,\"total\":1,\"offset\":0,\"worlds\":[\"not-object\"]}");
+                return;
+            }
+            case "badworldsdim" -> {
+                respond(exchange, 200, "application/json",
+                        "{\"ok\":true,\"serverTime\":1,\"total\":1,\"offset\":0,\"worlds\":[{\"world\":\"w\",\"dimensions\":[\"bad\"]}]}");
+                return;
+            }
+            case "badworldsfield" -> {
+                respond(exchange, 200, "application/json",
+                        "{\"ok\":true,\"serverTime\":1,\"total\":1,\"offset\":0,\"worlds\":["
+                                + "{\"world\":\"w\",\"dimensions\":[{\"dimension\":\"minecraft:overworld\",\"regions\":1,\"lastUpdatedAt\":1}]}]}");
                 return;
             }
             case "big-exact", "big-over" -> {
@@ -214,7 +277,7 @@ class MapApiClientTest {
                     "{\"ok\":true,\"world\":\"w\",\"dimensions\":[{\"dimension\":\"minecraft:overworld\","
                             + "\"chunks\":12,\"regions\":2,\"lastUpdatedAt\":4321}]}");
             case "/api/v1/worlds" -> respond(exchange, 200, "application/json",
-                    "{\"ok\":true,\"serverTime\":7777,\"worlds\":["
+                    "{\"ok\":true,\"serverTime\":7777,\"total\":2,\"offset\":0,\"worlds\":["
                             + "{\"world\":\"play.example.org-0123456789abcdef\",\"dimensions\":["
                             + "{\"dimension\":\"minecraft:overworld\",\"chunks\":12,\"regions\":2,\"lastUpdatedAt\":4321},"
                             + "{\"dimension\":\"minecraft:the_nether\",\"chunks\":3,\"regions\":1,\"lastUpdatedAt\":5000}]},"
@@ -320,6 +383,7 @@ class MapApiClientTest {
         MapApiClient client = new MapApiClient(config(base));
         MapApiClient.WorldsResult result = client.worlds();
         assertEquals(7777, result.serverTime());
+        assertEquals(2, result.total());
         assertEquals(2, result.worlds().size());
         MapApiClient.WorldSummary first = result.worlds().get(0);
         assertEquals("play.example.org-0123456789abcdef", first.world());
@@ -331,6 +395,30 @@ class MapApiClientTest {
         MapApiClient.WorldSummary second = result.worlds().get(1);
         assertEquals("singleplayer-world-abcdef0123456789", second.world());
         assertTrue(second.dimensions().isEmpty());
+    }
+
+    @Test
+    void worldsPagesThroughTheCompleteBoundedCatalog() {
+        MapApiClient client = new MapApiClient(config(base + "/paged"));
+        MapApiClient.WorldsResult result = client.worlds();
+        assertEquals(8888, result.serverTime());
+        assertEquals(130, result.total());
+        assertEquals(130, result.worlds().size());
+        assertEquals("world-0", result.worlds().get(0).world());
+        assertEquals("world-129", result.worlds().get(129).world());
+        assertEquals(3, pagedWorldRequests.get(), "130 worlds at 64 per page need three requests");
+    }
+
+    @Test
+    void worldsRejectsMalformedEntriesAndPreservesHttpStatus() {
+        for (String prefix : new String[]{"/badworldsworld", "/badworldsdim", "/badworldsfield"}) {
+            MapApiClient malformed = new MapApiClient(config(base + prefix));
+            MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, malformed::worlds);
+            assertTrue(error.getMessage().contains("Invalid response"), error.getMessage());
+        }
+        MapApiClient unauthorized = new MapApiClient(config(base + "/err401"));
+        MapApiClient.ApiException statusError = assertThrows(MapApiClient.ApiException.class, unauthorized::worlds);
+        assertEquals(401, statusError.statusCode());
     }
 
     @Test

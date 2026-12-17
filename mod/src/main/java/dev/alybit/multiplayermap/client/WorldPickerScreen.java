@@ -23,7 +23,9 @@ public final class WorldPickerScreen extends Screen {
     private final String selectedWorld;
     private List<MapApiClient.WorldSummary> worlds;
     private int page;
-    private boolean requestedWorlds;
+    private boolean initialRequestStarted;
+    private boolean loading = true;
+    private String worldError = "";
 
     public WorldPickerScreen(MapScreen parent, MapClient mapClient,
                              List<MapApiClient.WorldSummary> initialWorlds, String selectedWorld) {
@@ -36,6 +38,10 @@ public final class WorldPickerScreen extends Screen {
 
     @Override
     protected void init() {
+        if (!mapClient.isConfigured()) {
+            loading = false;
+            worldError = "Map server is not configured.";
+        }
         int panelWidth = panelWidth();
         int x = (width - panelWidth) / 2;
         int maxRows = maxRows();
@@ -68,10 +74,20 @@ public final class WorldPickerScreen extends Screen {
         }
 
         int bottomY = height - 26;
-        int backWidth = Math.min(120, panelWidth);
-        addRenderableWidget(Button.builder(Component.literal("Back"), button -> closeToParent())
-                .bounds((width - backWidth) / 2, bottomY, backWidth, 20)
-                .build());
+        if (!worldError.isEmpty()) {
+            int half = Math.max(60, (panelWidth - 8) / 2);
+            addRenderableWidget(Button.builder(Component.literal("Retry"), button -> retryWorlds())
+                    .bounds(x, bottomY, half, 20)
+                    .build());
+            addRenderableWidget(Button.builder(Component.literal("Back"), button -> closeToParent())
+                    .bounds(x + half + 8, bottomY, panelWidth - half - 8, 20)
+                    .build());
+        } else {
+            int backWidth = Math.min(120, panelWidth);
+            addRenderableWidget(Button.builder(Component.literal("Back"), button -> closeToParent())
+                    .bounds((width - backWidth) / 2, bottomY, backWidth, 20)
+                    .build());
+        }
         if (totalPages > 1) {
             int navY = bottomY - 24;
             int navWidth = Math.min(90, (panelWidth - 8) / 2);
@@ -89,16 +105,39 @@ public final class WorldPickerScreen extends Screen {
                     .build()).active = page < totalPages - 1;
         }
 
-        if (!requestedWorlds) {
-            requestedWorlds = true;
-            mapClient.requestWorlds(result -> {
-                if (minecraft.gui.screen() != this) {
-                    return;
-                }
-                worlds = mergeWorlds(result);
-                rebuildWidgets();
-            });
+        if (mapClient.isConfigured() && !initialRequestStarted && worldError.isEmpty()) {
+            initialRequestStarted = true;
+            startWorldsRequest();
         }
+    }
+
+    private void retryWorlds() {
+        loading = true;
+        worldError = "";
+        rebuildWidgets();
+        if (mapClient.isConfigured()) {
+            startWorldsRequest();
+        }
+    }
+
+    private void startWorldsRequest() {
+        loading = true;
+        mapClient.requestWorlds(result -> {
+            if (minecraft.gui.screen() != this) {
+                return;
+            }
+            worlds = mergeWorlds(result);
+            loading = false;
+            worldError = "";
+            rebuildWidgets();
+        }, message -> {
+            if (minecraft.gui.screen() != this) {
+                return;
+            }
+            loading = false;
+            worldError = message == null || message.isBlank() ? "Could not load map worlds." : message;
+            rebuildWidgets();
+        });
     }
 
     private int panelWidth() {
@@ -156,7 +195,13 @@ public final class WorldPickerScreen extends Screen {
         int panelWidth = panelWidth();
         int maxRows = maxRows();
         int totalPages = Math.max(1, (worlds.size() + maxRows - 1) / maxRows);
-        if (totalPages > 1) {
+        if (!worldError.isEmpty()) {
+            String message = MapRenderUtil.fitText(font, "Could not load worlds: " + worldError, width - 16);
+            graphics.centeredText(font, Component.literal(message), width / 2, height - 44, 0xFFFF9C9C);
+        } else if (loading) {
+            graphics.centeredText(font, Component.literal("Loading worlds..."),
+                    width / 2, height - 44, 0xFF8FD1FF);
+        } else if (totalPages > 1) {
             graphics.centeredText(font, Component.literal("Page " + (page + 1) + " / " + totalPages),
                     width / 2, height - 44, 0xFFAAB4BE);
         }

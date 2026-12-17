@@ -84,7 +84,10 @@ public final class MapApiClient {
     public record WorldSummary(String world, List<MetaDimension> dimensions) {
     }
 
-    public record WorldsResult(long serverTime, List<WorldSummary> worlds) {
+    public record WorldsResult(long serverTime, int total, List<WorldSummary> worlds) {
+    }
+
+    private record WorldsPage(long serverTime, int total, int offset, List<WorldSummary> worlds) {
     }
 
     public record UploadChunk(int x, int z, byte[] pixels) {
@@ -326,20 +329,59 @@ public final class MapApiClient {
         }
     }
 
+    private static final int WORLDS_PAGE_SIZE = 64;
+    private static final int MAX_WORLDS_PAGES = 4096;
+
+    /**
+     * Loads the complete bounded world catalog page by page (each response stays under the JSON
+     * response cap). The server returns {@code total}/{@code offset} so an incomplete or
+     * inconsistent paged response is rejected instead of silently hiding worlds.
+     */
     public WorldsResult worlds() {
-        HttpResult result = send("GET", Protocol.PATH_WORLDS, null, null, false, null, MAX_JSON_RESPONSE_BYTES);
+        List<WorldSummary> all = new ArrayList<>();
+        long serverTime = 0;
+        int total = 0;
+        int offset = 0;
+        for (int pageIndex = 0; pageIndex < MAX_WORLDS_PAGES; pageIndex++) {
+            String query = "limit=" + WORLDS_PAGE_SIZE + "&offset=" + offset;
+            HttpResult result = send("GET", Protocol.PATH_WORLDS, query, null, false, null, MAX_JSON_RESPONSE_BYTES);
+            WorldsPage page = parseWorldsPage(result, offset);
+            serverTime = page.serverTime();
+            total = page.total();
+            all.addAll(page.worlds());
+            if (all.size() >= total) {
+                return new WorldsResult(serverTime, total, all);
+            }
+            if (page.worlds().isEmpty() || page.worlds().size() < WORLDS_PAGE_SIZE) {
+                throw new ApiException("Map server returned an incomplete world list.", 0);
+            }
+            offset += page.worlds().size();
+        }
+        throw new ApiException("Map server returned too many world pages.", 0);
+    }
+
+    private WorldsPage parseWorldsPage(HttpResult result, int requestedOffset) {
         try {
             JsonObject root = parseObject(result);
             long serverTime = requireLong(root, "serverTime");
+            int total = requireInt(root, "total");
+            int offset = requireInt(root, "offset");
+            if (total < 0 || offset != requestedOffset) {
+                throw new JsonParseException("Inconsistent world page metadata");
+            }
+            JsonArray worldsArray = requireArray(root, "worlds");
+            if (worldsArray.size() > WORLDS_PAGE_SIZE) {
+                throw new JsonParseException("World page exceeds the requested size");
+            }
             List<WorldSummary> worlds = new ArrayList<>();
-            for (JsonElement element : requireArray(root, "worlds")) {
+            for (JsonElement element : worldsArray) {
                 if (!element.isJsonObject()) {
                     throw new JsonParseException("World entry is not an object");
                 }
                 JsonObject object = element.getAsJsonObject();
                 worlds.add(new WorldSummary(requireString(object, "world"), parseDimensions(object)));
             }
-            return new WorldsResult(serverTime, worlds);
+            return new WorldsPage(serverTime, total, offset, worlds);
         } catch (RuntimeException e) {
             throw invalidResponse(result, e);
         }

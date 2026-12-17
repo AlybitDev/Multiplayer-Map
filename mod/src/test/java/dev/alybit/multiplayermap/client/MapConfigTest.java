@@ -134,6 +134,23 @@ class MapConfigTest {
     }
 
     @Test
+    void metadataErrorsForWorldsAndDimensionsAreIndependent() {
+        MapConfig config = new MapConfig();
+        config.serverUrl = "http://127.0.0.1:8787";
+        config.password = "test-pass!";
+        MapClient client = new MapClient(config, tempDir.resolve("errors-config.json"));
+        client.reportDimensionError("dimension refresh failed");
+        client.clearWorldsError();
+        assertTrue(client.lastError().contains("dimension refresh failed"));
+        client.reportWorldsError("world catalog failed");
+        client.clearDimensionError();
+        assertTrue(client.lastError().contains("world catalog failed"),
+                "a successful dimension refresh must not clear a worlds error");
+        client.clearWorldsError();
+        assertEquals("", client.lastError());
+    }
+
+    @Test
     void loadAndSaveRoundTrip() {
         Path file = tempDir.resolve("config").resolve("multiplayermap.json");
         MapConfig config = new MapConfig();
