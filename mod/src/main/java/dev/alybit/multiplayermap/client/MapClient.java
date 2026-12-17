@@ -29,6 +29,7 @@ public final class MapClient {
     private final Path configPath;
     private final ExecutorService executor;
     private final TileTextureManager tiles;
+    private final OverviewTextureManager overviews;
     private final ChunkSyncManager sync;
     private final AtomicLong generation = new AtomicLong();
 
@@ -63,6 +64,7 @@ public final class MapClient {
             return thread;
         });
         this.tiles = new TileTextureManager(this);
+        this.overviews = new OverviewTextureManager(this);
         this.sync = new ChunkSyncManager(this);
         rebuildApi();
     }
@@ -87,6 +89,10 @@ public final class MapClient {
 
     public TileTextureManager tiles() {
         return tiles;
+    }
+
+    public OverviewTextureManager overviews() {
+        return overviews;
     }
 
     public ChunkSyncManager sync() {
@@ -252,6 +258,7 @@ public final class MapClient {
         clearWorldsError();
         rebuildApi();
         tiles.clear();
+        overviews.clear();
         sync.onWorldChanged(currentWorldKey, currentDimensionKey);
     }
 

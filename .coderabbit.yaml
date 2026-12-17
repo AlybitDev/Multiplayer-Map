@@ -29,12 +29,12 @@ reviews:
     - path: "server/src/main/java/**"
       instructions: |
         Security and reliability are the priority for the map server.
-        - Every /api/v1 route must go through rate limiting, the correct HTTP method check, and constant-time bearer authentication before reading a request body. /healthz is the only unauthenticated API.
+        - Every /api/v1 route must go through the correct HTTP method check and constant-time bearer authentication before reading a request body. /healthz is the only unauthenticated API.
         - Validate all client-controlled values: protocol version, world ID, dimension ID, chunk/region bounds, Base64 decoding and exact 1024-byte pixel payloads. Reject an entire batch on any invalid chunk so partial writes cannot happen.
-        - Bodies must be bounded both before and after gzip decompression (decompression bombs). Do not trust Content-Length or X-Forwarded-For unless trustProxy is explicitly enabled.
+        - Bodies must be bounded both before and after gzip decompression (decompression bombs). Do not trust Content-Length.
         - Never log passwords, bearer tokens or Authorization headers. Never place raw world/dimension strings into filesystem paths; keep the Base64URL directory encoding and validation.
         - Check lock ordering, per-region/per-dimension synchronization, cache invalidation, atomic file replacement, and style-consistent error handling. Timestamps must come from the server clock, not clients.
-        - Flag any change that weakens authentication, rate limiting, bounds checks, or silently leaks internal exception details in HTTP responses.
+        - Flag any change that weakens authentication, bounds checks, or silently leaks internal exception details in HTTP responses.
     - path: "common/src/main/java/**"
       instructions: |
         This module is the wire format shared by the server, the Fabric mod and (indirectly) tests.
@@ -47,7 +47,7 @@ reviews:
         - Network I/O belongs on the shared executor; results post back via Minecraft.execute and must check the generation/session guard so stale responses from an old world or config never mutate state.
         - Check for texture and bitmap leaks on refresh, eviction, world change, config change and screen close. Released texture identifiers must never be rendered.
         - Never log, put in a URL, or display the map password. Validate server URLs, forbid redirects, bound response sizes and validate PNG headers before uploading textures.
-        - Review sync correctness: hash comparison, stale refresh scheduling, backoff, rate limiting, clock offset handling, upload batch size, and avoiding upload loops between clients.
+        - Review sync correctness: hash comparison, stale refresh scheduling, backoff, upload pacing, clock offset handling, upload batch size, and avoiding upload loops between clients.
         - Key mappings must stay rebindable via vanilla Controls and use lang entries. Screens must use the 26.4 extraction APIs correctly and keep mutation limited to the client thread.
     - path: "server/src/main/resources/web/**"
       instructions: |

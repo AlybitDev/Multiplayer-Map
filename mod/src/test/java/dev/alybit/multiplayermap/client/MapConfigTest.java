@@ -47,10 +47,10 @@ class MapConfigTest {
         config.rescanIntervalSeconds = 0;
         config.sanitize();
         assertEquals("https://map.example.com/base", config.normalizedServerUrl());
-        assertEquals(2.0, config.minimapZoom);
+        assertEquals(4.0, config.minimapZoom);
         assertEquals(0.0, config.minimapAnchorX);
         assertEquals(1.0, config.minimapAnchorY);
-        assertEquals(256, config.minimapSize);
+        assertEquals(512, config.minimapSize);
         assertEquals(1, config.refreshIntervalMinutes);
         assertEquals(30, config.rescanIntervalSeconds);
 

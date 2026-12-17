@@ -55,7 +55,7 @@ class MapServerIntegrationTest {
         clock = new MutableClock(1_800_000_000_000L);
         ServerConfig config = new ServerConfig(
                 "127.0.0.1", 0, tempDir.resolve("data"), Hashing.sha256(PASSWORD), true,
-                60, 1000, false, 4096, 16, 8, 4);
+                60, 4096, 16, 8, 4);
         server = new MapServer(config, clock);
         server.start();
         base = "http://127.0.0.1:" + server.port();
@@ -489,7 +489,7 @@ class MapServerIntegrationTest {
             String token = malformed[i];
             ServerConfig configWithMatchingDigest = new ServerConfig(
                     "127.0.0.1", 0, tempDir.resolve("token-format-" + i), Hashing.sha256(token), true,
-                    60, 1000, false, 4096, 16, 8, 2);
+                    60, 4096, 16, 8, 2);
             try (MapServer tokenServer = new MapServer(configWithMatchingDigest, clock)) {
                 tokenServer.start();
                 String tokenBase = "http://127.0.0.1:" + tokenServer.port();
@@ -503,7 +503,7 @@ class MapServerIntegrationTest {
         String printable = "tilde~ok";
         ServerConfig printableConfig = new ServerConfig(
                 "127.0.0.1", 0, tempDir.resolve("token-format-control"), Hashing.sha256(printable), true,
-                60, 1000, false, 4096, 16, 8, 2);
+                60, 4096, 16, 8, 2);
         try (MapServer printableServer = new MapServer(printableConfig, clock)) {
             printableServer.start();
             String printableBase = "http://127.0.0.1:" + printableServer.port();
@@ -729,53 +729,16 @@ class MapServerIntegrationTest {
     }
 
     @Test
-    void rateLimitReturns429AndRecoversAfterWindow() throws Exception {
-        ServerConfig limitedConfig = new ServerConfig(
-                "127.0.0.1", 0, tempDir.resolve("limited"), Hashing.sha256(PASSWORD), true,
-                60, 3, false, 4096, 16, 8, 2);
-        try (MapServer limited = new MapServer(limitedConfig, clock)) {
-            limited.start();
-            String limitedBase = "http://127.0.0.1:" + limited.port();
-            for (int i = 0; i < 3; i++) {
-                HttpResponse<byte[]> ok = http.send(HttpRequest.newBuilder(URI.create(limitedBase + Protocol.PATH_INFO))
-                        .header("Authorization", "Bearer " + PASSWORD).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
-                assertEquals(200, ok.statusCode());
-            }
-            HttpResponse<byte[]> blocked = http.send(HttpRequest.newBuilder(URI.create(limitedBase + Protocol.PATH_INFO))
-                    .header("Authorization", "Bearer " + PASSWORD).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
-            assertEquals(429, blocked.statusCode());
-            long retryAfter = Long.parseLong(blocked.headers().firstValue("Retry-After").orElse("0"));
-            assertTrue(retryAfter >= 1 && retryAfter <= 60);
-
-            // Health checks do not consume API quota.
-            assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(limitedBase + Protocol.PATH_HEALTH)).GET().build(),
-                    HttpResponse.BodyHandlers.ofByteArray()).statusCode());
-
-            clock.advanceMillis(60_001);
-            HttpResponse<byte[]> recovered = http.send(HttpRequest.newBuilder(URI.create(limitedBase + Protocol.PATH_INFO))
-                    .header("Authorization", "Bearer " + PASSWORD).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
-            assertEquals(200, recovered.statusCode());
-        }
-    }
-
-    @Test
-    void trustProxyControlsRateLimitKey() throws Exception {
-        ServerConfig proxyConfig = new ServerConfig(
-                "127.0.0.1", 0, tempDir.resolve("proxy"), Hashing.sha256(PASSWORD), true,
-                60, 1, true, 4096, 16, 8, 2);
-        try (MapServer proxy = new MapServer(proxyConfig, clock)) {
-            proxy.start();
-            String proxyBase = "http://127.0.0.1:" + proxy.port();
-            for (String ip : new String[]{"203.0.113.7", "203.0.113.8"}) {
-                HttpResponse<byte[]> response = http.send(HttpRequest.newBuilder(URI.create(proxyBase + Protocol.PATH_INFO))
-                        .header("Authorization", "Bearer " + PASSWORD)
-                        .header("X-Forwarded-For", ip + ", 10.0.0.1").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
-                assertEquals(200, response.statusCode());
-            }
-            HttpResponse<byte[]> secondFromSameIp = http.send(HttpRequest.newBuilder(URI.create(proxyBase + Protocol.PATH_INFO))
-                    .header("Authorization", "Bearer " + PASSWORD)
-                    .header("X-Forwarded-For", "203.0.113.7").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
-            assertEquals(429, secondFromSameIp.statusCode());
+    void apiRequestsAreNotRateLimited() throws Exception {
+        // The server used to allow 600 requests/minute per client; bursts and X-Forwarded-For
+        // headers must not be throttled now.
+        HttpRequest request = HttpRequest.newBuilder(URI.create(base + Protocol.PATH_INFO))
+                .header("Authorization", "Bearer " + PASSWORD)
+                .header("X-Forwarded-For", "203.0.113.7")
+                .GET().build();
+        for (int i = 0; i < 650; i++) {
+            assertEquals(200, http.send(request, HttpResponse.BodyHandlers.ofByteArray()).statusCode(),
+                    "request " + i + " must not be rate limited");
         }
     }
 }

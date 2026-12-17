@@ -7,9 +7,6 @@ services:
       # In .env, single-quote the password so Compose does not interpolate '$' characters.
       MPMAP_PASSWORD: ${MPMAP_PASSWORD:?Set MPMAP_PASSWORD in .env or your shell}
       MPMAP_STALE_AFTER_MINUTES: ${MPMAP_STALE_AFTER_MINUTES:-360}
-      MPMAP_RATE_LIMIT_PER_MINUTE: ${MPMAP_RATE_LIMIT_PER_MINUTE:-600}
-      # Set to "true" only when a reverse proxy overwrites X-Forwarded-For for every request.
-      MPMAP_TRUST_PROXY: "false"
     ports:
       # Loopback-only by default: terminate TLS in a reverse proxy before sharing the service
       # (see README). Change the host address only when another layer restricts direct access.

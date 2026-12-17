@@ -18,7 +18,7 @@
 
 - [ ] No passwords, tokens, private server data or `run/` files are committed
 - [ ] Wire/protocol changes bump the protocol version and update `docs/http-api.md`
-- [ ] Authentication, rate limiting, input validation and HTTPS guidance are still intact
+- [ ] Authentication, input validation, bounded requests and HTTPS guidance are still intact
 - [ ] Client-side changes stay on the client thread for Minecraft APIs and release textures/bitmaps
 
 ## Review

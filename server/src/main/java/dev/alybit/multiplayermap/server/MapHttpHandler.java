@@ -35,8 +35,8 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
 /**
- * HTTP API for the shared map. All /api/v1 endpoints except /healthz require a bearer
- * token and are rate limited per client address.
+ * HTTP API for the shared map. All API endpoints require a bearer token; the health check,
+ * web viewer and favicon are public.
  */
 final class MapHttpHandler implements HttpHandler {
     private static final Logger LOGGER = Logger.getLogger("multiplayermap");
@@ -47,20 +47,18 @@ final class MapHttpHandler implements HttpHandler {
     private final TileService tiles;
     private final OverviewService overviews;
     private final AuthService auth;
-    private final RateLimiter rateLimiter;
     private final Clock clock;
     private final ObjectMapper mapper = new ObjectMapper();
     private final byte[] viewerHtml;
     private final String version;
 
     MapHttpHandler(ServerConfig config, RegionStore store, TileService tiles, OverviewService overviews,
-                   AuthService auth, RateLimiter rateLimiter, Clock clock, String version) {
+                   AuthService auth, Clock clock, String version) {
         this.config = config;
         this.store = store;
         this.tiles = tiles;
         this.overviews = overviews;
         this.auth = auth;
-        this.rateLimiter = rateLimiter;
         this.clock = clock;
         this.version = version;
         this.viewerHtml = loadViewer();
@@ -154,32 +152,12 @@ final class MapHttpHandler implements HttpHandler {
         }
     }
 
-    /** Rate limit, then authenticate. Both happen before any request body is read. */
+    /** Check the HTTP method, then authenticate. Both happen before any request body is read. */
     private void requireApiAccess(HttpExchange exchange, String expectedMethod) {
-        String clientIp = clientIp(exchange);
-        RateLimiter.Decision decision = rateLimiter.check(clientIp, clock.millis());
-        if (!decision.allowed()) {
-            throw new HttpException(429, "Too many requests", Map.of(
-                    "Retry-After", Long.toString(decision.retryAfterSeconds())));
-        }
         requireMethod(exchange, expectedMethod);
         if (!auth.isAuthorized(exchange.getRequestHeaders().getFirst("Authorization"))) {
             throw new HttpException(401, "Unauthorized", Map.of("WWW-Authenticate", "Bearer realm=\"multiplayer-map\""));
         }
-    }
-
-    private String clientIp(HttpExchange exchange) {
-        if (config.trustProxy()) {
-            String forwarded = exchange.getRequestHeaders().getFirst("X-Forwarded-For");
-            if (forwarded != null) {
-                int comma = forwarded.indexOf(',');
-                String first = (comma >= 0 ? forwarded.substring(0, comma) : forwarded).trim();
-                if (!first.isEmpty() && first.length() <= 64) {
-                    return first;
-                }
-            }
-        }
-        return exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 
     private void handleInfo(HttpExchange exchange) throws IOException {

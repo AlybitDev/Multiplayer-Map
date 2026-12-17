@@ -74,6 +74,14 @@ class MapScreenLogicTest {
     }
 
     @Test
+    void zoomLabelHandlesDeepZoomOutValues() {
+        assertEquals("8.00x", MapScreen.formatZoom(8.0));
+        assertEquals("0.25x", MapScreen.formatZoom(0.25));
+        assertEquals("0.050x", MapScreen.formatZoom(0.05));
+        assertEquals("0.0025x", MapScreen.formatZoom(0.0025));
+    }
+
+    @Test
     void worldButtonShowsReadablePartOfDerivedWorldId() {
         assertEquals("play.example.org_25565", MapScreen.friendlyWorldName("play.example.org_25565-0123456789abcdef"));
         assertEquals("new_world", MapScreen.friendlyWorldName("new_world-abcdef0123456789"));

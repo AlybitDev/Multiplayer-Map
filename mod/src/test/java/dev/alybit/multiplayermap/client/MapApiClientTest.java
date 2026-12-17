@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -136,6 +137,21 @@ class MapApiClientTest {
         } else if (path.startsWith("/fullpage/")) {
             mode = "fullpage";
             path = path.substring("/fullpage".length());
+        } else if (path.startsWith("/overviewok/")) {
+            mode = "overviewok";
+            path = path.substring("/overviewok".length());
+        } else if (path.startsWith("/overview304/")) {
+            mode = "overview304";
+            path = path.substring("/overview304".length());
+        } else if (path.startsWith("/overviewbadheaders/")) {
+            mode = "overviewbadheaders";
+            path = path.substring("/overviewbadheaders".length());
+        } else if (path.startsWith("/overviewbadbounds/")) {
+            mode = "overviewbadbounds";
+            path = path.substring("/overviewbadbounds".length());
+        } else if (path.startsWith("/overviewbadtype/")) {
+            mode = "overviewbadtype";
+            path = path.substring("/overviewbadtype".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -253,6 +269,38 @@ class MapApiClientTest {
                 }
                 json.append("]}");
                 respond(exchange, 200, "application/json", json.toString());
+                return;
+            }
+            case "overviewok", "overview304", "overviewbadheaders", "overviewbadbounds", "overviewbadtype" -> {
+                if (!path.equals("/api/v1/overview")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                lastIfNoneMatch.set(exchange.getRequestHeaders().getFirst("If-None-Match"));
+                exchange.getResponseHeaders().set("ETag", "\"ov-1\"");
+                exchange.getResponseHeaders().set("X-Map-Width", "512");
+                exchange.getResponseHeaders().set("X-Map-Height", "91");
+                exchange.getResponseHeaders().set("X-Map-Min-X", "-1120");
+                exchange.getResponseHeaders().set("X-Map-Min-Z", "-1280");
+                exchange.getResponseHeaders().set("X-Map-Max-X", "10272");
+                exchange.getResponseHeaders().set("X-Map-Max-Z", "752");
+                if (mode.equals("overviewbadheaders")) {
+                    exchange.getResponseHeaders().set("X-Map-Width", "not-a-number");
+                }
+                if (mode.equals("overviewbadbounds")) {
+                    exchange.getResponseHeaders().set("X-Map-Max-X", "-5000");
+                }
+                if (mode.equals("overview304")) {
+                    exchange.sendResponseHeaders(304, -1);
+                    exchange.close();
+                    return;
+                }
+                boolean badType = mode.equals("overviewbadtype");
+                exchange.getResponseHeaders().set("Content-Type", badType ? "text/plain" : "image/png");
+                byte[] bytes = "overview-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
                 return;
             }
             case "big-exact", "big-over" -> {
@@ -431,6 +479,45 @@ class MapApiClientTest {
         assertEquals(304, second.status());
         assertEquals(null, second.png());
         assertEquals("\"etag-1\"", second.etag());
+    }
+
+    @Test
+    void overviewParsesHeadersEtagsAndConditionalResponses() {
+        MapApiClient client = new MapApiClient(config(base + "/overviewok"));
+        MapApiClient.OverviewResult first = client.fetchOverview("mc.example.org", "minecraft:overworld", null);
+        assertEquals(200, first.status());
+        assertEquals(512, first.width());
+        assertEquals(91, first.height());
+        assertEquals(-1120, first.minX());
+        assertEquals(-1280, first.minZ());
+        assertEquals(10272, first.maxX());
+        assertEquals(752, first.maxZ());
+        assertEquals("\"ov-1\"", first.etag());
+        assertEquals("overview-bytes", new String(first.png(), StandardCharsets.UTF_8));
+        assertEquals("Bearer test-pass!", lastAuth.get());
+        assertTrue(lastRawQuery.get().contains("world=mc.example.org"));
+        assertTrue(lastRawQuery.get().contains("dimension=minecraft%3Aoverworld"));
+        assertNull(lastIfNoneMatch.get());
+
+        MapApiClient cached = new MapApiClient(config(base + "/overview304"));
+        MapApiClient.OverviewResult notModified = cached.fetchOverview("w", "d:dim", "\"ov-1\"");
+        assertEquals(304, notModified.status());
+        assertNull(notModified.png());
+        assertEquals("\"ov-1\"", notModified.etag());
+        assertEquals(512, notModified.width());
+        assertEquals(91, notModified.height());
+        assertEquals("\"ov-1\"", lastIfNoneMatch.get());
+    }
+
+    @Test
+    void overviewRejectsMalformedHeadersBoundsAndContentType() {
+        for (String prefix : new String[]{"/overviewbadheaders", "/overviewbadbounds", "/overviewbadtype"}) {
+            MapApiClient client = new MapApiClient(config(base + prefix));
+            MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class,
+                    () -> client.fetchOverview("w", "d:dim", null));
+            assertTrue(error.getMessage().contains("overview") || error.getMessage().contains("Invalid response"),
+                    error.getMessage());
+        }
     }
 
     @Test

@@ -51,9 +51,7 @@ public final class MapServerMain {
         LOGGER.info(() -> "Multiplayer Map server " + server.version() + " listening on http://"
                 + config.host() + ":" + server.port());
         LOGGER.info(() -> "Data directory: " + config.dataDir().toAbsolutePath().normalize()
-                + " | stale after " + config.staleAfterMinutes() + " min"
-                + " | rate limit " + config.rateLimitPerMinute() + " req/min"
-                + " | trustProxy=" + config.trustProxy());
+                + " | stale after " + config.staleAfterMinutes() + " min");
         if (config.passwordWasPlaintext()) {
             LOGGER.warning("A plaintext password is configured. Prefer MPMAP_PASSWORD or passwordSha256 and put the server behind HTTPS.");
         } else {
@@ -79,8 +77,8 @@ public final class MapServerMain {
 
                 Environment:
                   MPMAP_PASSWORD, MPMAP_PASSWORD_SHA256, MPMAP_HOST, MPMAP_PORT, MPMAP_DATA_DIR,
-                  MPMAP_STALE_AFTER_MINUTES, MPMAP_RATE_LIMIT_PER_MINUTE, MPMAP_TRUST_PROXY,
-                  MPMAP_TILE_CACHE_SIZE, MPMAP_REGION_CACHE_SIZE, MPMAP_THREADS
+                  MPMAP_STALE_AFTER_MINUTES, MPMAP_TILE_CACHE_SIZE, MPMAP_REGION_CACHE_SIZE,
+                  MPMAP_THREADS
 
                 A password is mandatory. Generate a digest with:
                   printf '%s' 'your-password' | sha256sum

@@ -127,6 +127,7 @@ public final class MapScreen extends Screen {
 
         addRenderableWidget(Button.builder(Component.literal("Refresh"), button -> {
                     mapClient.tiles().markAllForRefresh();
+                    mapClient.overviews().markAllForRefresh();
                     requestDimensions();
                     requestWorlds();
                 })
@@ -543,6 +544,10 @@ public final class MapScreen extends Screen {
         if (!mapClient.isConfigured() || selectedWorld.isEmpty() || selectedDimension.isEmpty()) {
             return;
         }
+        if (ViewportMath.shouldUseOverview(pixelsPerBlock, width, height)) {
+            drawOverview(graphics, now);
+            return;
+        }
         double halfWidthBlocks = width / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
         double halfHeightBlocks = height / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
         int minRx = ViewportMath.minRegionForBlock(centerX - halfWidthBlocks);
@@ -577,6 +582,26 @@ public final class MapScreen extends Screen {
         }
     }
 
+    private void drawOverview(GuiGraphicsExtractor graphics, long now) {
+        OverviewTextureManager.OverviewTexture overview = mapClient.overviews().textureFor(
+                selectedWorld, selectedDimension, now);
+        if (overview == null) {
+            return;
+        }
+        double x0 = ViewportMath.blockToScreenX(overview.minX(), width / 2.0, centerX, pixelsPerBlock);
+        double z0 = ViewportMath.blockToScreenZ(overview.minZ(), height / 2.0, centerZ, pixelsPerBlock);
+        double x1 = ViewportMath.blockToScreenX(overview.maxX(), width / 2.0, centerX, pixelsPerBlock);
+        double z1 = ViewportMath.blockToScreenZ(overview.maxZ(), height / 2.0, centerZ, pixelsPerBlock);
+        if (x1 <= 0 || z1 <= 0 || x0 >= width || z0 >= height) {
+            return;
+        }
+        TextureHandle handle = minecraft.getTextureManager().getTexture(overview.textureId());
+        graphics.blit(handle.textureView(), handle.sampler(),
+                (int) Math.round(x0), (int) Math.round(z0),
+                (int) Math.round(x1), (int) Math.round(z1),
+                0.0F, 1.0F, 0.0F, 1.0F);
+    }
+
     private void drawPlayerMarker(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {
         if (minecraft.player == null) {
             return;
@@ -608,20 +633,32 @@ public final class MapScreen extends Screen {
     private void drawBottomBar(GuiGraphicsExtractor graphics, int bottomBarHeight) {
         Font font = minecraft.font;
         int textY = height - 13;
-        String left = String.format(Locale.ROOT, "X %.0f  Z %.0f  |  Chunk %d, %d  |  %s / %s  |  Zoom %.2fx",
+        String left = String.format(Locale.ROOT, "X %.0f  Z %.0f  |  Chunk %d, %d  |  %s / %s  |  Zoom %s",
                 centerX, centerZ,
                 MapMath.blockToChunk((int) Math.floor(centerX)),
                 MapMath.blockToChunk((int) Math.floor(centerZ)),
                 selectedWorld.isEmpty() ? "World" : friendlyWorldName(selectedWorld),
-                MapRenderUtil.dimensionShortName(selectedDimension), pixelsPerBlock);
+                MapRenderUtil.dimensionShortName(selectedDimension), formatZoom(pixelsPerBlock));
         graphics.text(font, MapRenderUtil.fitText(font, left, width - 16), 8, textY, 0xFFD8E0E8, false);
 
-        String hint = "Drag: pan  |  Scroll: zoom  |  WASD / arrows: move";
+        String hint = ViewportMath.shouldUseOverview(pixelsPerBlock, width, height)
+                ? "Overview - zoom in for detailed tiles"
+                : "Drag: pan  |  Scroll: zoom  |  WASD / arrows: move";
         int leftWidth = font.width(left);
         int hintWidth = font.width(hint);
         if (leftWidth + hintWidth + 36 < width) {
             graphics.text(font, hint, width - hintWidth - 8, textY, 0xFF8D9AA8, false);
         }
+    }
+
+    static String formatZoom(double pixelsPerBlock) {
+        if (pixelsPerBlock >= 0.1) {
+            return String.format(Locale.ROOT, "%.2fx", pixelsPerBlock);
+        }
+        if (pixelsPerBlock >= 0.01) {
+            return String.format(Locale.ROOT, "%.3fx", pixelsPerBlock);
+        }
+        return String.format(Locale.ROOT, "%.4fx", pixelsPerBlock);
     }
 
     private void drawNotices(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {

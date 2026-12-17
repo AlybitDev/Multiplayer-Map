@@ -17,6 +17,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -64,6 +65,10 @@ public final class MapApiClient {
     }
 
     public record TileResult(int status, byte[] png, String etag) {
+    }
+
+    public record OverviewResult(int status, byte[] png, String etag, int width, int height,
+                                 long minX, long minZ, long maxX, long maxZ) {
     }
 
     public record ServerChunk(int x, int z, long updatedAt, String hash) {
@@ -318,6 +323,69 @@ public final class MapApiClient {
         return new TileResult(200, result.body(), result.etag());
     }
 
+    /**
+     * Fetches the downscaled overview image covering the explored bounds of a dimension.
+     * The bounds and expected pixel dimensions come from response headers and are validated
+     * cheaply here; callers still validate/decode the PNG before creating a GPU texture.
+     */
+    public OverviewResult fetchOverview(String world, String dimension, String ifNoneMatch) {
+        String query = "world=" + encode(world) + "&dimension=" + encode(dimension);
+        HttpResult result = send("GET", Protocol.PATH_OVERVIEW, query, null, false, ifNoneMatch,
+                Protocol.MAX_TILE_BYTES);
+        if (result.bodyError() != null) {
+            throw new ApiException(result.bodyError(), 0);
+        }
+        int width = requireHeaderInt(result, "X-Map-Width", 1, 512);
+        int height = requireHeaderInt(result, "X-Map-Height", 1, 512);
+        long minX = requireHeaderLong(result, "X-Map-Min-X");
+        long minZ = requireHeaderLong(result, "X-Map-Min-Z");
+        long maxX = requireHeaderLong(result, "X-Map-Max-X");
+        long maxZ = requireHeaderLong(result, "X-Map-Max-Z");
+        long worldBorder = Protocol.MAX_WORLD_BORDER_BLOCKS;
+        if (minX >= maxX || minZ >= maxZ
+                || minX < -worldBorder || maxX > worldBorder
+                || minZ < -worldBorder || maxZ > worldBorder) {
+            throw new ApiException("Invalid response from map server.", result.status());
+        }
+        String etag = result.etag() != null ? result.etag() : ifNoneMatch;
+        if (result.status() == 304) {
+            return new OverviewResult(304, null, etag, width, height, minX, minZ, maxX, maxZ);
+        }
+        String contentType = result.contentType();
+        if (contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).startsWith("image/png")) {
+            throw new ApiException("Map server returned an unexpected overview format.", result.status());
+        }
+        if (result.body() == null || result.body().length == 0) {
+            throw new ApiException("Map server returned an empty overview.", result.status());
+        }
+        return new OverviewResult(200, result.body(), etag, width, height, minX, minZ, maxX, maxZ);
+    }
+
+    private static String requireHeader(HttpResult result, String name) {
+        String value = result.headers().firstValue(name).orElse(null);
+        if (value == null || value.isBlank()) {
+            throw new ApiException("Invalid response from map server.", result.status());
+        }
+        return value.trim();
+    }
+
+    private static long requireHeaderLong(HttpResult result, String name) {
+        String value = requireHeader(result, name);
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new ApiException("Invalid response from map server.", result.status());
+        }
+    }
+
+    private static int requireHeaderInt(HttpResult result, String name, int min, int max) {
+        long value = requireHeaderLong(result, name);
+        if (value < min || value > max) {
+            throw new ApiException("Invalid response from map server.", result.status());
+        }
+        return (int) value;
+    }
+
     public MetaResult meta(String world) {
         String query = "world=" + encode(world);
         HttpResult result = send("GET", Protocol.PATH_META, query, null, false, null, MAX_JSON_RESPONSE_BYTES);
@@ -426,7 +494,8 @@ public final class MapApiClient {
         return dimensions;
     }
 
-    private record HttpResult(int status, byte[] body, String etag, String contentType, String bodyError) {
+    private record HttpResult(int status, byte[] body, String etag, String contentType, String bodyError,
+                              HttpHeaders headers) {
     }
 
     private HttpResult send(String method, String path, String query, byte[] body, boolean gzip,
@@ -524,13 +593,13 @@ public final class MapApiClient {
                     : "Connection to map server failed while reading response.";
             // A 2xx status below 400 means the server accepted the request; callers decide
             // whether the missing body is fatal (strict reads) or non-fatal (ingest delivery).
-            return new HttpResult(status, null, etag, contentType, bodyError);
+            return new HttpResult(status, null, etag, contentType, bodyError, response.headers());
         }
 
         if (status >= 400) {
             throw new ApiException(describeError(status, responseBody), status);
         }
-        return new HttpResult(status, responseBody, etag, contentType, null);
+        return new HttpResult(status, responseBody, etag, contentType, null, response.headers());
     }
 
     private static void closeQuietly(InputStream stream) {

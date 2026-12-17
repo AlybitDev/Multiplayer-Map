@@ -109,7 +109,12 @@ public final class TileTextureManager {
 
     public TileTextureManager(MapClient client) {
         this(client, client.executor(), task -> Minecraft.getInstance().execute(task),
-                System::currentTimeMillis, null, new MinecraftTileFactory());
+                System::currentTimeMillis, null, minecraftTextureFactory());
+    }
+
+    /** Shared GPU texture creation/release used by tile and overview texture caches. */
+    static TileFactory minecraftTextureFactory() {
+        return new MinecraftTileFactory();
     }
 
     TileTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,

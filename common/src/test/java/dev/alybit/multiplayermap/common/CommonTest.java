@@ -129,8 +129,23 @@ class CommonTest {
         assertEquals(1234.5, ViewportMath.screenToBlockX(screenX, 640, 1000, 2.0), 1e-9);
         assertEquals(-987.25, ViewportMath.screenToBlockZ(screenZ, 360, -500, 2.0), 1e-9);
         assertEquals(ViewportMath.MIN_ZOOM, ViewportMath.clampZoom(0.0001));
+        assertEquals(0.0025, ViewportMath.clampZoom(0.0025));
+        assertEquals(0.01, ViewportMath.clampZoom(0.01));
         assertEquals(ViewportMath.MAX_ZOOM, ViewportMath.clampZoom(1e9));
         assertEquals(1.0, ViewportMath.clampZoom(Double.NaN));
+    }
+
+    @Test
+    void overviewModeStartsWhenTileCountWouldExceedTheBudget() {
+        // 1280px / (256 px per tile * 12 tiles per axis) = 0.4167 px/block.
+        assertEquals(false, ViewportMath.shouldUseOverview(1.0, 1280, 720));
+        assertEquals(false, ViewportMath.shouldUseOverview(0.42, 1280, 720));
+        assertEquals(true, ViewportMath.shouldUseOverview(0.41, 1280, 720));
+        assertEquals(true, ViewportMath.shouldUseOverview(0.25, 1280, 720));
+        assertEquals(true, ViewportMath.shouldUseOverview(0.01, 1280, 720));
+        assertEquals(true, ViewportMath.shouldUseOverview(0.0025, 1920, 1080));
+        // A small viewport with the same zoom needs fewer tiles.
+        assertEquals(false, ViewportMath.shouldUseOverview(0.3, 600, 400));
     }
 
     @Test

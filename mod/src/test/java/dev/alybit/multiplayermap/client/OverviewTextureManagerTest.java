@@ -1,0 +1,263 @@
+package dev.alybit.multiplayermap.client;
+
+import net.minecraft.resources.Identifier;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class OverviewTextureManagerTest {
+    @TempDir
+    Path tempDir;
+
+    private static byte[] validPng;
+
+    @BeforeAll
+    static void createOverviewPng() throws Exception {
+        BufferedImage image = new BufferedImage(32, 16, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, 0xff336699);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(image, "png", out);
+        validPng = out.toByteArray();
+    }
+
+    private static final class ManualExecutor implements Executor {
+        private final Deque<Runnable> tasks = new ArrayDeque<>();
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        int pending() {
+            return tasks.size();
+        }
+
+        void runAll() {
+            while (!tasks.isEmpty()) {
+                tasks.removeFirst().run();
+            }
+        }
+    }
+
+    private static final class FakeFactory implements TileTextureManager.TileFactory {
+        private int created;
+        private final List<Identifier> released = new ArrayList<>();
+
+        @Override
+        public Identifier create(byte[] png) {
+            created++;
+            return Identifier.fromNamespaceAndPath("multiplayermap", "overview-test/" + created);
+        }
+
+        @Override
+        public void release(Identifier identifier) {
+            released.add(identifier);
+        }
+    }
+
+    private MapClient testClient() {
+        MapConfig config = new MapConfig();
+        config.password = "test-pass!";
+        return new MapClient(config, tempDir.resolve("multiplayermap.json"));
+    }
+
+    private static MapApiClient.OverviewResult loaded(String etag, long maxX, long maxZ) {
+        return new MapApiClient.OverviewResult(200, validPng, etag, 32, 16, 0, 0, maxX, maxZ);
+    }
+
+    private static MapApiClient.OverviewResult notModified(String etag) {
+        return new MapApiClient.OverviewResult(304, null, etag, 32, 16, 0, 0, 512, 256);
+    }
+
+    @Test
+    void loadsOverviewAndRevalidatesWithEtag() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        List<String> sentEtags = new ArrayList<>();
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> {
+                    sentEtags.add(etag);
+                    return calls.getAndIncrement() == 0 ? loaded("\"etag-1\"", 512, 256)
+                            : notModified("\"etag-2\"");
+                }, factory);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        assertEquals(1, work.pending());
+        work.runAll();
+        OverviewTextureManager.OverviewTexture first = overviews.textureFor("w", "d:dim", 1_000_000L);
+        assertNotNull(first);
+        assertEquals(1, factory.created);
+        assertEquals(1, overviews.cachedEntryCount());
+        assertEquals(512, first.maxX());
+        assertEquals(256, first.maxZ());
+        assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_001_000L).textureId());
+        assertEquals(0, work.pending(), "no revalidation before the 15-second deadline");
+
+        clock.set(1_015_000L);
+        OverviewTextureManager.OverviewTexture revalidating = overviews.textureFor("w", "d:dim", 1_015_000L);
+        assertSame(first.textureId(), revalidating.textureId());
+        assertEquals(1, work.pending());
+        clock.set(1_015_500L);
+        work.runAll();
+        assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_015_500L).textureId());
+        assertEquals(2, calls.get());
+        assertEquals(Arrays.asList(null, "\"etag-1\""), sentEtags);
+    }
+
+    @Test
+    void invalidatedOverviewStaysVisibleUntilReplacementLoads() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> {
+                    int call = calls.getAndIncrement();
+                    return call == 0 ? loaded("\"etag-1\"", 512, 256)
+                            : new MapApiClient.OverviewResult(200, validPng, "\"etag-2\"", 32, 16,
+                                    0, 0, 1024, 512);
+                }, factory);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runAll();
+        OverviewTextureManager.OverviewTexture original = overviews.textureFor("w", "d:dim", 1_000_000L);
+        assertNotNull(original);
+
+        overviews.invalidate("w", "d:dim");
+        OverviewTextureManager.OverviewTexture stale = overviews.textureFor("w", "d:dim", 1_000_010L);
+        assertSame(original.textureId(), stale.textureId());
+        assertEquals(512, stale.maxX(), "old bounds remain visible while refreshing");
+        assertEquals(1, work.pending());
+        assertEquals(0, factory.released.size(), "old texture is kept until the replacement arrives");
+
+        clock.set(1_000_020L);
+        work.runAll();
+        OverviewTextureManager.OverviewTexture updated = overviews.textureFor("w", "d:dim", 1_000_020L);
+        assertNotNull(updated);
+        assertNotSame(original.textureId(), updated.textureId());
+        assertEquals(1024, updated.maxX());
+        assertEquals(512, updated.maxZ());
+        assertEquals(2, factory.created);
+        assertEquals(1, factory.released.size());
+        assertEquals(original.textureId(), factory.released.get(0));
+        assertEquals(0, work.pending());
+    }
+
+    @Test
+    void invalidatingWhileFetchInFlightSchedulesOneFollowUp() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> loaded("\"etag-" + (calls.incrementAndGet()) + "\"", 512, 256),
+                factory);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        assertEquals(1, work.pending());
+        overviews.invalidate("w", "d:dim");
+        clock.set(1_000_010L);
+        work.runAll();
+
+        OverviewTextureManager.OverviewTexture first = overviews.textureFor("w", "d:dim", 1_000_010L);
+        assertNotNull(first);
+        assertEquals(1, factory.created);
+        assertEquals(1, work.pending(), "invalidation during flight requests one follow-up refresh");
+        assertSame(first.textureId(), overviews.textureFor("w", "d:dim", 1_000_010L).textureId());
+
+        work.runAll();
+        OverviewTextureManager.OverviewTexture refreshed = overviews.textureFor("w", "d:dim", 1_000_020L);
+        assertNotSame(first.textureId(), refreshed.textureId());
+        assertEquals(0, work.pending(), "the follow-up refresh must not queue a third fetch");
+        assertEquals(2, calls.get());
+        assertEquals(2, factory.created);
+        assertEquals(1, factory.released.size());
+    }
+
+    @Test
+    void missingOverviewIsQuietAndRetriesLater() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> {
+                    throw new MapApiClient.ApiException("No map data for this world and dimension", 404);
+                }, factory);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runAll();
+        assertNull(overviews.textureFor("w", "d:dim", 1_001_000L));
+        assertEquals(0, work.pending());
+        assertEquals("", client.lastError(), "a missing overview must not show an error banner");
+        assertEquals(0, factory.created);
+
+        overviews.textureFor("w", "d:dim", 1_015_001L);
+        assertEquals(1, work.pending(), "missing overviews are retried after the quiet delay");
+    }
+
+    @Test
+    void malformedReplacementKeepsKnownGoodOverview() {
+        MapClient client = testClient();
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        byte[] truncated = Arrays.copyOf(validPng, validPng.length / 2);
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run, clock::get,
+                (key, etag) -> calls.getAndIncrement() == 0 ? loaded("\"etag-1\"", 512, 256)
+                        : new MapApiClient.OverviewResult(200, truncated, "\"etag-2\"", 32, 16,
+                                0, 0, 1024, 512), factory);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runAll();
+        OverviewTextureManager.OverviewTexture original = overviews.textureFor("w", "d:dim", 1_000_000L);
+        assertNotNull(original);
+
+        overviews.invalidate("w", "d:dim");
+        assertSame(original.textureId(), overviews.textureFor("w", "d:dim", 1_000_010L).textureId());
+        clock.set(1_000_020L);
+        work.runAll();
+        assertSame(original.textureId(), overviews.textureFor("w", "d:dim", 1_000_020L).textureId(),
+                "malformed replacement bytes must not replace the cached overview");
+        assertEquals(1, factory.created);
+        assertTrue(factory.released.isEmpty());
+        assertTrue(client.lastError().contains("overview image"), client.lastError());
+    }
+
+    @Test
+    void pngValidationRejectsWrongDimensionsAndBadData() {
+        assertThrows(MapApiClient.ApiException.class,
+                () -> OverviewTextureManager.validateOverviewPng(validPng, 512, 16));
+        assertThrows(MapApiClient.ApiException.class,
+                () -> OverviewTextureManager.validateOverviewPng(Arrays.copyOf(validPng, validPng.length / 2), 32, 16));
+        assertThrows(MapApiClient.ApiException.class,
+                () -> OverviewTextureManager.validateOverviewPng(null, 32, 16));
+    }
+}
