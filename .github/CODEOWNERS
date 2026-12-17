@@ -1,0 +1,7 @@
+# Default owner for every pull request in this repository.
+* @AlybitDev
+
+# Security-sensitive server and protocol code.
+/server/src/main/java/ @AlybitDev
+/common/src/main/java/ @AlybitDev
+/.github/ @AlybitDev

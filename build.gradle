@@ -1,0 +1,5 @@
+// Shared settings for the plain Java modules. The Fabric module is configured in mod/build.gradle.
+subprojects {
+    group = rootProject.group
+    version = rootProject.version
+}

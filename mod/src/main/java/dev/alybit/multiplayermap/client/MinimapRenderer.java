@@ -1,0 +1,139 @@
+package dev.alybit.multiplayermap.client;
+
+import dev.alybit.multiplayermap.common.MapMath;
+import dev.alybit.multiplayermap.common.Protocol;
+import dev.alybit.multiplayermap.common.ViewportMath;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.texture.TextureHandle;
+import net.minecraft.resources.Identifier;
+
+/**
+ * Shared renderer for the HUD minimap and the minimap-layout preview. The minimap is
+ * north-up and centred on the player; the arrow rotates with the player's yaw.
+ */
+public final class MinimapRenderer {
+    private MinimapRenderer() {
+    }
+
+    private static final int PANEL_BACKGROUND = 0xE60B1016;
+    private static final int BORDER_COLOR = 0xFF05080C;
+    private static final int BORDER_HIGHLIGHT = 0x66FFFFFF;
+    private static final int LABEL_BACKGROUND = 0xB80B1016;
+    private static final int LABEL_TEXT = 0xFFE8EDF2;
+    private static final int NORTH_TEXT = 0xFFFFD866;
+
+    public static void render(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
+                              int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
+        renderInternal(graphics, mapClient, player, x, y, size, minimapPixelsPerBlock(pixelsPerBlock), drawCoords);
+    }
+
+    /**
+     * Renders with an already-scaled pixels-per-block value (layout preview). The configuration
+     * clamp must have been applied before the preview frame scaling, and is not repeated here.
+     */
+    static void renderScaled(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
+                             int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
+        renderInternal(graphics, mapClient, player, x, y, size, pixelsPerBlock, drawCoords);
+    }
+
+    /** Pixels per block for the layout preview: configured zoom clamped, then frame-scaled. */
+    static double previewPixelsPerBlock(double configuredZoom, double frameScale) {
+        return minimapPixelsPerBlock(configuredZoom) * frameScale;
+    }
+
+    private static void renderInternal(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
+                                       int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
+        if (player == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        int right = x + size;
+        int bottom = y + size;
+        int centerX = x + size / 2;
+        int centerY = y + size / 2;
+
+        // Drop shadow, panel, then clipped tiles.
+        graphics.fill(x - 1, y, right + 2, bottom + 2, 0x66000000);
+        graphics.fill(x, y, right, bottom, PANEL_BACKGROUND);
+
+        String world = mapClient.currentWorldKey();
+        String dimension = mapClient.currentDimensionKey();
+        if (mapClient.isConfigured() && !world.isEmpty() && !dimension.isEmpty()) {
+            double blocksX = pixelsPerBlock;
+            double halfBlocks = (size / 2.0) / blocksX;
+            double playerX = player.getX();
+            double playerZ = player.getZ();
+
+            int minRx = ViewportMath.minRegionForBlock(playerX - halfBlocks);
+            int maxRx = ViewportMath.maxRegionForBlock(playerX + halfBlocks);
+            int minRz = ViewportMath.minRegionForBlock(playerZ - halfBlocks);
+            int maxRz = ViewportMath.maxRegionForBlock(playerZ + halfBlocks);
+
+            graphics.enableScissor(x, y, right, bottom);
+            for (int rz = minRz; rz <= maxRz; rz++) {
+                for (int rx = minRx; rx <= maxRx; rx++) {
+                    double tileX0 = centerX + (MapMath.regionToBlock(rx) - playerX) * blocksX;
+                    double tileY0 = centerY + (MapMath.regionToBlock(rz) - playerZ) * blocksX;
+                    double tileX1 = tileX0 + Protocol.TILE_PIXELS * blocksX;
+                    double tileY1 = tileY0 + Protocol.TILE_PIXELS * blocksX;
+                    if (tileX1 <= x || tileY1 <= y || tileX0 >= right || tileY0 >= bottom) {
+                        continue;
+                    }
+                    Identifier texture = mapClient.tiles().textureFor(
+                            new TileTextureManager.TileKey(world, dimension, rx, rz), now);
+                    if (texture != null) {
+                        TextureHandle handle = Minecraft.getInstance().getTextureManager().getTexture(texture);
+                        graphics.blit(handle.textureView(), handle.sampler(),
+                                (int) Math.round(tileX0), (int) Math.round(tileY0),
+                                (int) Math.round(tileX1), (int) Math.round(tileY1),
+                                0.0F, 1.0F, 0.0F, 1.0F);
+                    }
+                }
+            }
+            graphics.disableScissor();
+        }
+
+        // Border: dark one-pixel frame with a subtle inner highlight.
+        graphics.fill(x - 1, y - 1, right + 1, y, BORDER_COLOR);
+        graphics.fill(x - 1, bottom, right + 1, bottom + 1, BORDER_COLOR);
+        graphics.fill(x - 1, y, x, bottom, BORDER_COLOR);
+        graphics.fill(right, y, right + 1, bottom, BORDER_COLOR);
+        graphics.fill(x, y, right, y + 1, BORDER_HIGHLIGHT);
+
+        // North marker in a small dark pill at the top centre.
+        Font font = Minecraft.getInstance().font;
+        int northWidth = font.width("N");
+        int northX = centerX - northWidth / 2;
+        graphics.fill(centerX - 6, y + 3, centerX + 6, y + 13, LABEL_BACKGROUND);
+        graphics.text(font, "N", northX, y + 4, NORTH_TEXT, false);
+
+        MapRenderUtil.drawPlayerArrow(graphics, centerX, centerY, player.getYRot());
+
+        if (drawCoords) {
+            String coords = player.getBlockX() + ", " + player.getBlockZ();
+            int width = font.width(coords);
+            int labelX = centerX - width / 2;
+            int availableHeight = graphics.guiHeight();
+            int labelY = (bottom + 16 <= availableHeight) ? bottom + 4 : y - 13;
+            if (labelY < 0) {
+                labelY = y + 4;
+            }
+            graphics.fill(labelX - 3, labelY - 2, labelX + width + 3, labelY + font.lineHeight + 1, LABEL_BACKGROUND);
+            graphics.text(font, coords, labelX, labelY, LABEL_TEXT, false);
+        }
+    }
+
+    /**
+     * Minimap scale in pixels per block. The supported range is 0.5–2.0; both sub-unit steps
+     * (0.5 and 0.75) must remain effective rather than being clamped up to 1.0.
+     */
+    static double minimapPixelsPerBlock(double configuredZoom) {
+        if (Double.isNaN(configuredZoom)) {
+            return 1.0;
+        }
+        return Math.max(0.5, Math.min(2.0, configuredZoom));
+    }
+}

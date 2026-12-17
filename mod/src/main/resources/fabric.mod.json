@@ -1,0 +1,29 @@
+{
+    "schemaVersion": 1,
+    "id": "multiplayermap",
+    "version": "${version}",
+    "name": "Multiplayer Map",
+    "description": "Shared world map for multiplayer servers. Explored chunks are uploaded to a map server you configure, merged with other players' discoveries, and shown in a fullscreen map and movable minimap.",
+    "authors": [
+        "AlybitDev"
+    ],
+    "contact": {
+        "homepage": "https://github.com/AlybitDev/Multiplayer-Map",
+        "sources": "https://github.com/AlybitDev/Multiplayer-Map",
+        "issues": "https://github.com/AlybitDev/Multiplayer-Map/issues"
+    },
+    "license": "MIT",
+    "icon": "assets/multiplayermap/icon.png",
+    "environment": "client",
+    "entrypoints": {
+        "client": [
+            "dev.alybit.multiplayermap.client.MultiplayerMapClient"
+        ]
+    },
+    "depends": {
+        "fabricloader": ">=0.20.1",
+        "minecraft": "~26.4",
+        "java": ">=25",
+        "fabric-api": "*"
+    }
+}
