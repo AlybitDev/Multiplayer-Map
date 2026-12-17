@@ -130,6 +130,12 @@ class MapApiClientTest {
         } else if (path.startsWith("/legacyworlds/")) {
             mode = "legacyworlds";
             path = path.substring("/legacyworlds".length());
+        } else if (path.startsWith("/oversizedpage/")) {
+            mode = "oversizedpage";
+            path = path.substring("/oversizedpage".length());
+        } else if (path.startsWith("/fullpage/")) {
+            mode = "fullpage";
+            path = path.substring("/fullpage".length());
         }
         switch (mode) {
             case "err401" -> {
@@ -205,6 +211,24 @@ class MapApiClientTest {
             case "badworldsoffsetonly" -> {
                 respond(exchange, 200, "application/json",
                         "{\"ok\":true,\"serverTime\":1,\"offset\":0,\"worlds\":[]}");
+                return;
+            }
+            case "oversizedpage", "fullpage" -> {
+                if (!path.equals("/api/v1/worlds")) {
+                    respond(exchange, 404, "application/json", "{\"ok\":false}");
+                    return;
+                }
+                int count = mode.equals("oversizedpage") ? 65 : 64;
+                StringBuilder json = new StringBuilder("{\"ok\":true,\"serverTime\":4242,\"total\":")
+                        .append(count).append(",\"offset\":0,\"worlds\":[");
+                for (int i = 0; i < count; i++) {
+                    if (i > 0) {
+                        json.append(',');
+                    }
+                    json.append("{\"world\":\"page-").append(i).append("\",\"dimensions\":[]}");
+                }
+                json.append("]}");
+                respond(exchange, 200, "application/json", json.toString());
                 return;
             }
             case "legacyworlds" -> {
@@ -467,6 +491,20 @@ class MapApiClientTest {
         assertEquals(1, legacyWorldRequests.get(),
                 "a response without total/offset is the complete catalog and must not be paged again");
         assertEquals("legacy-69", result.worlds().get(69).world());
+    }
+
+    @Test
+    void worldsRejectsOversizedPaginatedPageButAcceptsAFullPage() {
+        MapApiClient valid = new MapApiClient(config(base + "/fullpage"));
+        MapApiClient.WorldsResult result = valid.worlds();
+        assertEquals(4242, result.serverTime());
+        assertEquals(64, result.total());
+        assertEquals(64, result.worlds().size());
+        assertEquals("page-63", result.worlds().get(63).world());
+
+        MapApiClient oversized = new MapApiClient(config(base + "/oversizedpage"));
+        MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, oversized::worlds);
+        assertTrue(error.getMessage().contains("Invalid response"), error.getMessage());
     }
 
     @Test

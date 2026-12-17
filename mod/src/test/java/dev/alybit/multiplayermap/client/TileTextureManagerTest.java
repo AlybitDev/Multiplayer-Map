@@ -274,6 +274,7 @@ class TileTextureManagerTest {
 
         work.runAll();
         Identifier refreshed = tiles.textureFor(key, 1_000_020L);
+        assertEquals(0, work.pending(), "the follow-up refresh must not queue a third fetch");
         assertNotSame(first, refreshed);
         assertEquals(2, calls.get());
         assertEquals(2, factory.created);
