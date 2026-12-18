@@ -113,9 +113,11 @@ public final class MinimapRenderer {
         MapRenderUtil.drawPlayerArrow(graphics, centerX, centerY, player.getYRot());
 
         if (drawCoords) {
-            String coords = player.getBlockX() + ", " + player.getBlockZ();
+            String coords = MapRenderUtil.fitText(font,
+                    formatCoords(player.getBlockX(), player.getBlockY(), player.getBlockZ()),
+                    Math.max(1, graphics.guiWidth() - 8));
             int width = font.width(coords);
-            int labelX = centerX - width / 2;
+            int labelX = coordinateLabelX(centerX, width, graphics.guiWidth());
             int availableHeight = graphics.guiHeight();
             int labelY = (bottom + 16 <= availableHeight) ? bottom + 4 : y - 13;
             if (labelY < 0) {
@@ -124,6 +126,18 @@ public final class MinimapRenderer {
             graphics.fill(labelX - 3, labelY - 2, labelX + width + 3, labelY + font.lineHeight + 1, LABEL_BACKGROUND);
             graphics.text(font, coords, labelX, labelY, LABEL_TEXT, false);
         }
+    }
+
+    /** Coordinate label shown under the minimap. */
+    static String formatCoords(int x, int y, int z) {
+        return x + ", " + y + ", " + z;
+    }
+
+    /** Keeps a centred coordinate label fully inside the screen with a small side margin. */
+    static int coordinateLabelX(int centerX, int labelWidth, int screenWidth) {
+        int margin = 4;
+        int maxX = Math.max(margin, screenWidth - margin - labelWidth);
+        return Math.max(margin, Math.min(maxX, centerX - labelWidth / 2));
     }
 
     /**

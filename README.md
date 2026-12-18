@@ -22,7 +22,7 @@ A **shared world map for Minecraft multiplayer**. It works like a collaborative 
 
 - **Collaborative exploration** — each player's client captures loaded chunks around them (top visible block → map colour, with subtle relief shading) and uploads 16×16 pixel snapshots. The server merges chunks per world, dimension and chunk coordinate; the newest accepted observation wins.
 - **Fullscreen map (`M`)** — opens on your current world and current dimension. Drag or use WASD/arrow keys to pan, scroll or `+`/`-` to zoom from **0.0025× to 8×**, a Center button, a **World** picker for other worlds on the same map server, a dimension button, and a player arrow that clamps to the edge when you pan away. At far zoom the map automatically switches to a server-rendered overview image of the whole explored area so huge maps stay responsive; zoom back in for detailed region tiles. Tiles reload automatically when players upload new data.
-- **Movable minimap (`N`)** — north-up, centred on the player, with a rotating player marker and coordinate label. Open the layout editor and drag the minimap where you want it; the saved position is normalised so it survives window resizing and GUI scale changes. Toggle it on/off and adjust its zoom (0.25×–4×) and size (64–512 px) with sliders in Settings.
+- **Movable minimap (`N`)** — north-up, centred on the player, with a rotating player marker and an `X, Y, Z` coordinate label. Open the layout editor and drag the minimap where you want it; the saved position is normalised so it survives window resizing and GUI scale changes. Toggle it on/off and adjust its zoom (0.25×–4×) and size (64–512 px) with sliders in Settings.
 - **Server and password settings** — edit URL, password, refresh interval, upload toggle, minimap toggle and minimap zoom/size sliders in the Settings screen. "Test Connection" checks the URL/password/protocol without saving. Password input is masked; the config file is written with owner-only permissions where supported.
 - **Shared server storage** — chunks are stored in compact fixed-size region files (16×16 chunks per file) under `data/worlds/...`, with atomic writes and corruption detection. Restarting the server keeps the map.
 - **Incremental sync** — uploads are gzipped batches. Before uploading, clients ask for lightweight per-chunk metadata (timestamp + content hash) and only upload chunks that are new, changed, or stale.
@@ -54,8 +54,8 @@ The map server is published on `127.0.0.1:8787` (override with `MPMAP_HOST_PORT`
 
 ```bash
 ./gradlew :server:fatJar
-# server/build/libs/multiplayer-map-server-0.1.2-all.jar
-MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.2-all.jar \
+# server/build/libs/multiplayer-map-server-0.1.3-all.jar
+MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.3-all.jar \
   --data-dir ./data
 ```
 
@@ -66,7 +66,7 @@ printf '%s' 'a-long-random-password' | sha256sum
 cp server/config.example.json server/config.json
 # Edit server/config.json and replace passwordSha256 with the 64-char digest printed above.
 # The example ships with a deliberately invalid placeholder, so the server refuses to start until you set it.
-java -jar server/build/libs/multiplayer-map-server-0.1.2-all.jar --config server/config.json
+java -jar server/build/libs/multiplayer-map-server-0.1.3-all.jar --config server/config.json
 ```
 
 > **Put the server behind HTTPS before exposing it to the internet.** The server itself speaks HTTP; use a reverse proxy such as Caddy:
@@ -87,10 +87,10 @@ Build it (or download the jar from a release / CI artifact):
 
 ```bash
 ./gradlew :mod:build
-# mod/build/libs/multiplayer-map-mod-0.1.2.jar
+# mod/build/libs/multiplayer-map-mod-0.1.3.jar
 ```
 
-Put `multiplayer-map-mod-0.1.2.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
+Put `multiplayer-map-mod-0.1.3.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
 
 ### 3. Configure the client
 
@@ -204,7 +204,7 @@ The requirement "if you walk in a region it needs to be sent again if it is some
 
 - Tile / region: 256×256 blocks = 16×16 chunks, 1 pixel per block, row-major north→south, west→east.
 - Chunk payload: 1024 bytes RGBA (16×16 pixels, R,G,B,A), Base64-encoded in JSON. Alpha 0 means no data.
-- Colours come from Minecraft's map palette for the top non-air block with a map colour, with a small north/west height-based shading factor. In ceiling dimensions the scan starts just below the vanilla roof layer (offset 121 from min Y) so the Nether cave floor is mapped instead of a flat bedrock roof.
+- Colours come from Minecraft's map palette for the top non-air block with a map colour, with a small north/west height-based shading factor. In ceiling dimensions (such as the Nether) the capture skips the solid bedrock/netherrack roof above the first open air gap and maps the top visible block below it (cave floor, lava or structures) instead of the flat roof; this also follows the dimension's actual height range rather than a fixed Y offset.
 - On disk, each region is one fixed-size binary file (~260 KiB): header `MPM1`, then 256 entries of `present(1) + updatedAt(8) + hash(8) + pixels(1024)`, big-endian. World and dimension directory names are Base64URL-encoded UTF-8 so unvalidated strings never touch the filesystem. Writes go to a temp file, are forced to disk, and atomically renamed. The data directory must support atomic file replacement (for example ext4, xfs, btrfs, APFS or NTFS); uploads fail with 500 rather than silently using a non-atomic fallback if the filesystem does not support it.
 - Full protocol details and `curl` examples: [`docs/http-api.md`](docs/http-api.md).
 
@@ -225,14 +225,14 @@ Requirements: JDK 25. The Gradle wrapper downloads Gradle 9.9 and dependencies.
 ```bash
 ./gradlew build          # compile everything + run all tests + build mod and server jars
 ./gradlew test           # tests only (common, server, mod)
-./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.2-all.jar
+./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.3-all.jar
 ./gradlew :mod:runClient # Minecraft 26.4 dev client with the mod
 ```
 
 Outputs:
 
-- `mod/build/libs/multiplayer-map-mod-0.1.2.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
-- `server/build/libs/multiplayer-map-server-0.1.2-all.jar` — runnable server with dependencies and bundled web viewer
+- `mod/build/libs/multiplayer-map-mod-0.1.3.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
+- `server/build/libs/multiplayer-map-server-0.1.3-all.jar` — runnable server with dependencies and bundled web viewer
 - `server/build/install/multiplayer-map-server/` — application distribution via `./gradlew :server:installDist`
 
 Docker image build: `docker build -t multiplayer-map-server:local .` (the Docker build excludes the Fabric module, so it only compiles `common` and `server`).
@@ -257,7 +257,7 @@ scripts/                Dev-only asset generator for the icon and player marker
 
 - `common`: coordinate math for negative coordinates, world-border bounds, validation, RGBA↔ARGB conversion, hashing, viewport math.
 - `server`: config precedence/validation and constructor bounds, region persistence/reloads/corruption detection, overwrite/bounds accounting, concurrent same-region updates, partial multi-region failure + retry consistency, cache invalidation + overlapping-build races for tiles and overviews, coherent overview bounds snapshots, transparent/cleared chunks, PNG tile composition and ETags, overview rendering and bounds headers, strict complete-body gzip validation, HTTP integration tests against an ephemeral `MapServer` (auth/token format with matching digests, methods, raw/decompressed body limits, Content-Type parameters, stale/bounds metadata, freshness validation, 304s, partial-write error handling, overview conditional requests, error responses).
-- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, hashed world ID derivation, API client parsing/auth/gzip/304/redirect/2xx-body-error handling against loopback stubs, HTTPS enforcement with loopback exception and opt-in, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom/preview coverage, minimap zoom/size slider mapping, fullscreen map overview threshold and zoom formatting, overview cache validation/revalidation/flicker-free invalidation, deterministic upload/freshness scheduling and guard tests, 413 batch shrink/retry, texture cache admission/current-frame protection and stale-completion tests.
+- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, hashed world ID derivation, API client parsing/auth/gzip/304/redirect/2xx-body-error handling against loopback stubs, HTTPS enforcement with loopback exception and opt-in, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom/preview coverage, minimap coordinate formatting, minimap zoom/size slider mapping, ceiling-dimension column sampling for Nether cave floors/roof fallback, fullscreen map overview threshold and zoom formatting, overview cache validation/revalidation/flicker-free invalidation, deterministic upload/freshness scheduling and guard tests, 413 batch shrink/retry, texture cache admission/current-frame protection and stale-completion tests.
 
 ## Contributing and CodeRabbit
 
@@ -267,7 +267,7 @@ All changes go through pull requests — `main` is protected, CI must pass, and 
 
 ## Releases
 
-Pushing a tag like `v0.1.2` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
+Pushing a tag like `v0.1.3` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
 
 ## License
 
