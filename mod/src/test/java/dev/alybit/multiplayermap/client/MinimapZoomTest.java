@@ -34,6 +34,18 @@ class MinimapZoomTest {
     }
 
     @Test
+    void minimapCoordinateLabelStaysInsideTheScreen() {
+        // Centred when there is room.
+        assertEquals(42, MinimapRenderer.coordinateLabelX(60, 36, 200));
+        // Clamped to the right margin when the minimap hugs the edge.
+        assertEquals(160, MinimapRenderer.coordinateLabelX(190, 36, 200));
+        // Clamped to the left margin.
+        assertEquals(4, MinimapRenderer.coordinateLabelX(0, 36, 200));
+        // A label wider than the screen still starts inside it.
+        assertEquals(4, MinimapRenderer.coordinateLabelX(100, 250, 200));
+    }
+
+    @Test
     void zoomIsClampedToSupportedRange() {
         assertEquals(0.25, MinimapRenderer.minimapPixelsPerBlock(0.1));
         assertEquals(4.0, MinimapRenderer.minimapPixelsPerBlock(99.0));

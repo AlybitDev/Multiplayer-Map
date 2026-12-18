@@ -3,7 +3,9 @@ package dev.alybit.multiplayermap.client;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -13,8 +15,27 @@ class ChunkCaptureTest {
     private static final int SOUL_SAND = 0xff513a2b;
     private static final int LAVA = 0xffdc0000;
 
-    private static ChunkCapture.ColumnColorSource columns(Map<Integer, Integer> colors) {
-        return y -> colors.getOrDefault(y, 0);
+    private static ChunkCapture.ColumnBlockSource columns(Map<Integer, Integer> colors) {
+        return columns(colors, Set.of());
+    }
+
+    /**
+     * Synthetic column: listed blocks have map colours, {@code transparentNonAir} has no map
+     * colour but is not air, and every remaining height is air.
+     */
+    private static ChunkCapture.ColumnBlockSource columns(Map<Integer, Integer> colors,
+                                                          Set<Integer> transparentNonAir) {
+        return new ChunkCapture.ColumnBlockSource() {
+            @Override
+            public int colorAt(int y) {
+                return colors.getOrDefault(y, 0);
+            }
+
+            @Override
+            public boolean isAirAt(int y) {
+                return !colors.containsKey(y) && !transparentNonAir.contains(y);
+            }
+        };
     }
 
     @Test
@@ -27,6 +48,16 @@ class ChunkCaptureTest {
                 120, 0, false, columns(column));
         assertEquals(90, sample.y());
         assertEquals(SOUL_SAND, sample.color());
+    }
+
+    @Test
+    void openSkyDimensionsIncludeTheLowerHeightBound() {
+        Map<Integer, Integer> column = new HashMap<>();
+        column.put(-64, NETHERRACK);
+        ChunkCapture.ColumnSample sample = ChunkCapture.sampleColumn(
+                127, -64, false, columns(column));
+        assertEquals(-64, sample.y());
+        assertEquals(NETHERRACK, sample.color());
     }
 
     @Test
@@ -45,6 +76,23 @@ class ChunkCaptureTest {
         ChunkCapture.ColumnSample sample = ChunkCapture.sampleColumn(
                 127, 0, true, columns(column));
         assertEquals(49, sample.y(), "should map the cave floor, not the flat roof");
+        assertEquals(SOUL_SAND, sample.color());
+    }
+
+    @Test
+    void ceilingDimensionsTreatOnlyAirAsTheRoofGap() {
+        Map<Integer, Integer> column = new HashMap<>();
+        column.put(127, ROOF);
+        for (int y = 110; y <= 126; y++) {
+            column.put(y, NETHERRACK);
+        }
+        column.remove(120); // glass: map-invisible but not air
+        column.put(49, SOUL_SAND);
+        Set<Integer> glass = new HashSet<>();
+        glass.add(120);
+        ChunkCapture.ColumnSample sample = ChunkCapture.sampleColumn(
+                127, 0, true, columns(column, glass));
+        assertEquals(49, sample.y(), "transparent non-air blocks must not expose a false floor");
         assertEquals(SOUL_SAND, sample.color());
     }
 
@@ -74,6 +122,17 @@ class ChunkCaptureTest {
     }
 
     @Test
+    void ceilingDimensionsIncludeTheLowerHeightBound() {
+        Map<Integer, Integer> column = new HashMap<>();
+        column.put(127, ROOF);
+        column.put(-64, NETHERRACK);
+        ChunkCapture.ColumnSample sample = ChunkCapture.sampleColumn(
+                127, -64, true, columns(column));
+        assertEquals(-64, sample.y());
+        assertEquals(NETHERRACK, sample.color());
+    }
+
+    @Test
     void ceilingDimensionsFallBackToTheTopVisibleBlockWhenFullySolid() {
         Map<Integer, Integer> column = new HashMap<>();
         for (int y = 0; y <= 127; y++) {
@@ -98,7 +157,7 @@ class ChunkCaptureTest {
     @Test
     void emptyColumnProducesNoMapColour() {
         ChunkCapture.ColumnSample sample = ChunkCapture.sampleColumn(
-                127, 0, true, y -> 0);
+                127, 0, true, columns(Map.of()));
         assertEquals(0, sample.color());
     }
 }

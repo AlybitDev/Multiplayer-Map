@@ -21,10 +21,12 @@ public final class ChunkCapture {
     private ChunkCapture() {
     }
 
-    /** Returns an ARGB colour for the block at a height, or 0 when it is not map-visible. */
-    @FunctionalInterface
-    interface ColumnColorSource {
+    /** Supplies map colour and air status for blocks along one vertical column. */
+    interface ColumnBlockSource {
+        /** ARGB colour with nonzero alpha for the block at {@code y}, or 0 when not map-visible. */
         int colorAt(int y);
+
+        boolean isAirAt(int y);
     }
 
     record ColumnSample(int y, int color) {
@@ -100,10 +102,10 @@ public final class ChunkCapture {
      * back to the topmost visible block if the column is solid or has no floor below the gap.
      */
     static ColumnSample sampleColumn(int topY, int minY, boolean ceilingDimension,
-                                     ColumnColorSource colors) {
+                                     ColumnBlockSource blocks) {
         if (!ceilingDimension) {
             for (int y = topY; y >= minY; y--) {
-                int color = colors.colorAt(y);
+                int color = blocks.colorAt(y);
                 if (color != 0) {
                     return new ColumnSample(y, color);
                 }
@@ -115,22 +117,29 @@ public final class ChunkCapture {
         int fallbackColor = 0;
         boolean belowRoof = false;
         for (int y = topY; y >= minY; y--) {
-            int color = colors.colorAt(y);
             if (!belowRoof) {
-                if (color == 0) {
+                // Only real air (cave/void air) marks the end of the roof; transparent
+                // non-air blocks such as glass remain part of it instead of exposing a floor.
+                if (blocks.isAirAt(y)) {
                     belowRoof = true;
-                } else if (fallbackColor == 0) {
+                    continue;
+                }
+                int color = blocks.colorAt(y);
+                if (color != 0 && fallbackColor == 0) {
                     fallbackY = y;
                     fallbackColor = color;
                 }
-            } else if (color != 0) {
-                return new ColumnSample(y, color);
+            } else {
+                int color = blocks.colorAt(y);
+                if (color != 0) {
+                    return new ColumnSample(y, color);
+                }
             }
         }
         return new ColumnSample(fallbackY, fallbackColor);
     }
 
-    private static final class ColumnProbe implements ColumnColorSource {
+    private static final class ColumnProbe implements ColumnBlockSource {
         private final ClientLevel level;
         private final LevelChunk chunk;
         private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
@@ -149,14 +158,18 @@ public final class ChunkCapture {
 
         @Override
         public int colorAt(int y) {
-            pos.set(worldX, y, worldZ);
-            BlockState state = chunk.getBlockState(pos);
+            BlockState state = chunk.getBlockState(pos.set(worldX, y, worldZ));
             MapColor mapColor = state.getMapColor(level, pos);
             if (mapColor == null || mapColor == MapColor.NONE) {
                 return 0;
             }
             int argb = mapColor.calculateARGBColor(MapColor.Brightness.NORMAL);
             return (argb >>> 24) == 0 ? 0 : argb;
+        }
+
+        @Override
+        public boolean isAirAt(int y) {
+            return chunk.getBlockState(pos.set(worldX, y, worldZ)).isAir();
         }
     }
 
