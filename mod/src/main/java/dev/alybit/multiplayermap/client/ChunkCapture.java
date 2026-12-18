@@ -21,12 +21,14 @@ public final class ChunkCapture {
     private ChunkCapture() {
     }
 
-    /**
-     * Height at which scanning starts in ceiling dimensions such as the Nether. Vanilla's
-     * surface heightmap sits on the bedrock roof there; starting just below it maps the
-     * cave floor instead of a flat roof.
-     */
-    private static final int CEILING_SCAN_OFFSET = 121;
+    /** Returns an ARGB colour for the block at a height, or 0 when it is not map-visible. */
+    @FunctionalInterface
+    interface ColumnColorSource {
+        int colorAt(int y);
+    }
+
+    record ColumnSample(int y, int color) {
+    }
 
     public static ChunkSnapshot capture(ClientLevel level, int chunkX, int chunkZ) {
         if (!MapMath.isValidChunk(chunkX, chunkZ)) {
@@ -39,41 +41,25 @@ public final class ChunkCapture {
 
         int minY = level.getMinY();
         int maxY = level.getMaxY();
-        int ceilingCap = level.dimensionType().hasCeiling()
-                ? Math.min(maxY, minY + CEILING_SCAN_OFFSET)
-                : maxY;
+        boolean ceilingDimension = level.dimensionType().hasCeiling();
 
         int[] colors = new int[Protocol.PIXELS_PER_CHUNK];
         int[] heights = new int[Protocol.PIXELS_PER_CHUNK];
         int baseX = chunkX * Protocol.CHUNK_BLOCKS;
         int baseZ = chunkZ * Protocol.CHUNK_BLOCKS;
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        ColumnProbe probe = new ColumnProbe(level, chunk);
 
         for (int localZ = 0; localZ < Protocol.CHUNK_BLOCKS; localZ++) {
             for (int localX = 0; localX < Protocol.CHUNK_BLOCKS; localX++) {
                 int worldX = baseX + localX;
                 int worldZ = baseZ + localZ;
                 int heightmapY = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, worldX, worldZ);
-                int y = Math.min(heightmapY, ceilingCap);
-                int color = 0;
-                int topY = minY;
-                while (y >= minY) {
-                    pos.set(worldX, y, worldZ);
-                    BlockState state = chunk.getBlockState(pos);
-                    MapColor mapColor = state.getMapColor(level, pos);
-                    if (mapColor != null && mapColor != MapColor.NONE) {
-                        int argb = mapColor.calculateARGBColor(MapColor.Brightness.NORMAL);
-                        if ((argb >>> 24) != 0) {
-                            color = argb;
-                            topY = y;
-                            break;
-                        }
-                    }
-                    y--;
-                }
+                int topY = Math.max(minY, Math.min(maxY, heightmapY));
+                probe.setColumn(worldX, worldZ);
+                ColumnSample sample = sampleColumn(topY, minY, ceilingDimension, probe);
                 int index = localZ * Protocol.CHUNK_BLOCKS + localX;
-                colors[index] = color;
-                heights[index] = topY;
+                colors[index] = sample.color();
+                heights[index] = sample.y();
             }
         }
 
@@ -104,6 +90,74 @@ public final class ChunkCapture {
         byte[] rgba = ChunkPixels.fromArgb(shaded);
         String hash = Hashing.chunkHashHex(rgba);
         return new ChunkSnapshot(chunkX, chunkZ, rgba, hash);
+    }
+
+    /**
+     * Samples one vertical column. Open-sky dimensions use the topmost visible block. Ceiling
+     * dimensions such as the Nether have a solid rock/bedrock roof above the playable caverns, so
+     * the topmost visible block would be flat roof material: skip the roof until the first open
+     * gap, then map the topmost visible block below it (cave floor, lava or structures). Falls
+     * back to the topmost visible block if the column is solid or has no floor below the gap.
+     */
+    static ColumnSample sampleColumn(int topY, int minY, boolean ceilingDimension,
+                                     ColumnColorSource colors) {
+        if (!ceilingDimension) {
+            for (int y = topY; y >= minY; y--) {
+                int color = colors.colorAt(y);
+                if (color != 0) {
+                    return new ColumnSample(y, color);
+                }
+            }
+            return new ColumnSample(minY, 0);
+        }
+
+        int fallbackY = minY;
+        int fallbackColor = 0;
+        boolean belowRoof = false;
+        for (int y = topY; y >= minY; y--) {
+            int color = colors.colorAt(y);
+            if (!belowRoof) {
+                if (color == 0) {
+                    belowRoof = true;
+                } else if (fallbackColor == 0) {
+                    fallbackY = y;
+                    fallbackColor = color;
+                }
+            } else if (color != 0) {
+                return new ColumnSample(y, color);
+            }
+        }
+        return new ColumnSample(fallbackY, fallbackColor);
+    }
+
+    private static final class ColumnProbe implements ColumnColorSource {
+        private final ClientLevel level;
+        private final LevelChunk chunk;
+        private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        private int worldX;
+        private int worldZ;
+
+        ColumnProbe(ClientLevel level, LevelChunk chunk) {
+            this.level = level;
+            this.chunk = chunk;
+        }
+
+        void setColumn(int worldX, int worldZ) {
+            this.worldX = worldX;
+            this.worldZ = worldZ;
+        }
+
+        @Override
+        public int colorAt(int y) {
+            pos.set(worldX, y, worldZ);
+            BlockState state = chunk.getBlockState(pos);
+            MapColor mapColor = state.getMapColor(level, pos);
+            if (mapColor == null || mapColor == MapColor.NONE) {
+                return 0;
+            }
+            int argb = mapColor.calculateARGBColor(MapColor.Brightness.NORMAL);
+            return (argb >>> 24) == 0 ? 0 : argb;
+        }
     }
 
     private static int clampChannel(long value) {

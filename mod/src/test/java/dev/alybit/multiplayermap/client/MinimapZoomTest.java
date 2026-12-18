@@ -29,6 +29,11 @@ class MinimapZoomTest {
     }
 
     @Test
+    void minimapCoordinateLabelIncludesAllThreeAxes() {
+        assertEquals("12, 64, -34", MinimapRenderer.formatCoords(12, 64, -34));
+    }
+
+    @Test
     void zoomIsClampedToSupportedRange() {
         assertEquals(0.25, MinimapRenderer.minimapPixelsPerBlock(0.1));
         assertEquals(4.0, MinimapRenderer.minimapPixelsPerBlock(99.0));

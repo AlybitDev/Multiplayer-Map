@@ -29,7 +29,7 @@ Identifiers:
 Public liveness check.
 
 ```json
-{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.2" }
+{ "ok": true, "service": "multiplayer-map-server", "version": "0.1.3" }
 ```
 
 ## `GET /api/v1/info`
@@ -44,7 +44,7 @@ Returns server capabilities and the current stale-after setting. Useful for conn
   "tileSize": 256,
   "chunkPixelsPerSide": 16,
   "maxChunksPerUpload": 128,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "serverTime": 1797340817866
 }
 ```
