@@ -63,6 +63,7 @@ public final class OverviewTextureManager {
         boolean loadingFromDisk;
         boolean diskChecked;
         boolean refreshRequested;
+        boolean verified;
         String serverScope = "";
         long lastUsed;
         long lastVerified;
@@ -124,7 +125,7 @@ public final class OverviewTextureManager {
                 return null;
             }
             entry = new Entry(key);
-            entry.serverScope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+            entry.serverScope = client.cacheScope();
             entry.lastUsed = nowMillis;
             entries.put(key, entry);
         }
@@ -148,6 +149,12 @@ public final class OverviewTextureManager {
             startFetch(entry, null, nowMillis);
         }
         return null;
+    }
+
+    /** True when the overview is showing a cached copy whose freshness has not been verified. */
+    boolean isStale(String world, String dimension) {
+        Entry entry = entries.get(new OverviewKey(world, dimension));
+        return entry != null && entry.state == State.LOADED && !entry.verified;
     }
 
     /** Forces loaded overviews to be revalidated on their next use (Refresh button). */
@@ -214,7 +221,6 @@ public final class OverviewTextureManager {
             } catch (RuntimeException e) {
                 cached = null;
                 LOGGER.debug("Ignoring invalid cached overview for {}: {}", key, e.getMessage());
-                cache.removeOverview(scope, key);
             }
             MapDiskCache.CachedOverview result = cached;
             callbackExecutor.execute(() -> applyDiskResult(key, entry, generation, result));
@@ -239,9 +245,6 @@ public final class OverviewTextureManager {
             identifier = textures.create(cached.png());
         } catch (RuntimeException e) {
             LOGGER.warn("Could not create cached overview texture for {}", key, e);
-            if (diskCache != null) {
-                diskCache.removeOverview(entry.serverScope, key);
-            }
             if (!entry.inFlight && now >= entry.nextAttemptAt) {
                 startFetch(entry, null, now);
             }
@@ -254,6 +257,7 @@ public final class OverviewTextureManager {
         entry.maxX = cached.maxX();
         entry.maxZ = cached.maxZ();
         entry.state = State.LOADED;
+        entry.verified = false;
         entry.lastVerified = 0L;
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
@@ -278,7 +282,7 @@ public final class OverviewTextureManager {
             try {
                 MapApiClient.OverviewResult result = fetch.fetch(key, etag);
                 validateOverviewResult(result);
-                if (cache != null && result.status() == 200) {
+                if (cache != null && result.status() == 200 && client.generation() == generation) {
                     cache.storeOverview(scope, key, result.png(), result.etag(),
                             result.width(), result.height(),
                             result.minX(), result.minZ(), result.maxX(), result.maxZ());
@@ -311,6 +315,7 @@ public final class OverviewTextureManager {
                 if (result.etag() != null) {
                     entry.etag = result.etag();
                 }
+                entry.verified = true;
                 entry.lastVerified = entry.refreshRequested ? 0L : now;
                 entry.nextAttemptAt = 0L;
                 entry.failures = 0;
@@ -334,6 +339,7 @@ public final class OverviewTextureManager {
             if (entry.state != State.LOADED) {
                 entry.state = State.ERROR;
             }
+            entry.verified = false;
             client.reportError("Could not load map overview image from server.");
             return;
         }
@@ -346,6 +352,7 @@ public final class OverviewTextureManager {
         entry.maxX = result.maxX();
         entry.maxZ = result.maxZ();
         entry.state = State.LOADED;
+        entry.verified = true;
         entry.lastVerified = entry.refreshRequested ? 0L : now;
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
@@ -373,6 +380,7 @@ public final class OverviewTextureManager {
             if (entry.state != State.LOADED) {
                 entry.state = State.ERROR;
             }
+            entry.verified = false;
             evictIfNeeded();
             return;
         }
@@ -381,6 +389,7 @@ public final class OverviewTextureManager {
         if (entry.state != State.LOADED) {
             entry.state = State.ERROR;
         }
+        entry.verified = false;
         evictIfNeeded();
         client.reportError(message);
     }

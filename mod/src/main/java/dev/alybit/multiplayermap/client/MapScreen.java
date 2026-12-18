@@ -29,6 +29,7 @@ public final class MapScreen extends Screen {
     private static final double PAN_STEP_PIXELS = 72.0;
     private static final String DEFAULT_DIMENSION = "minecraft:overworld";
     static final String OFFLINE_NOTICE = "Map server offline - showing cached tiles (not up to date)";
+    static final String STALE_NOTICE = "Showing cached map tiles (not up to date)";
 
     private final MapClient mapClient;
 
@@ -526,7 +527,7 @@ public final class MapScreen extends Screen {
         long now = System.currentTimeMillis();
 
         graphics.fill(0, 0, width, height, 0xFF0B1016);
-        drawTiles(graphics, topBarHeight, bottomBarHeight, now);
+        boolean showingStale = drawTiles(graphics, topBarHeight, bottomBarHeight, now);
         drawPlayerMarker(graphics, topBarHeight, bottomBarHeight);
 
         // Translucent chrome bars.
@@ -536,18 +537,17 @@ public final class MapScreen extends Screen {
         graphics.fill(0, height - bottomBarHeight, width, height - bottomBarHeight + 1, 0x33FFFFFF);
 
         drawBottomBar(graphics, bottomBarHeight);
-        drawNotices(graphics, topBarHeight, bottomBarHeight);
+        drawNotices(graphics, topBarHeight, bottomBarHeight, showingStale);
 
         super.extractRenderState(graphics);
     }
 
-    private void drawTiles(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight, long now) {
+    private boolean drawTiles(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight, long now) {
         if (!mapClient.isConfigured() || selectedWorld.isEmpty() || selectedDimension.isEmpty()) {
-            return;
+            return false;
         }
         if (ViewportMath.shouldUseOverview(pixelsPerBlock, width, height)) {
-            drawOverview(graphics, now);
-            return;
+            return drawOverview(graphics, now);
         }
         double halfWidthBlocks = width / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
         double halfHeightBlocks = height / 2.0 / pixelsPerBlock + Protocol.TILE_PIXELS;
@@ -556,6 +556,7 @@ public final class MapScreen extends Screen {
         int minRz = ViewportMath.minRegionForBlock(centerZ - halfHeightBlocks);
         int maxRz = ViewportMath.maxRegionForBlock(centerZ + halfHeightBlocks);
         double tilePixels = Protocol.TILE_PIXELS * pixelsPerBlock;
+        boolean showingStale = false;
 
         for (int rz = minRz; rz <= maxRz; rz++) {
             for (int rx = minRx; rx <= maxRx; rx++) {
@@ -569,11 +570,13 @@ public final class MapScreen extends Screen {
                 if (x1 < 0 || y1 < topBarHeight || x0 > width || y0 > height - bottomBarHeight) {
                     continue;
                 }
-                Identifier texture = mapClient.tiles().textureFor(
-                        new TileTextureManager.TileKey(selectedWorld, selectedDimension, rx, rz), now);
+                TileTextureManager.TileKey key =
+                        new TileTextureManager.TileKey(selectedWorld, selectedDimension, rx, rz);
+                Identifier texture = mapClient.tiles().textureFor(key, now);
                 if (texture == null) {
                     continue;
                 }
+                showingStale |= mapClient.tiles().isStale(key);
                 TextureHandle handle = minecraft.getTextureManager().getTexture(texture);
                 graphics.blit(handle.textureView(), handle.sampler(),
                         (int) Math.round(x0), (int) Math.round(y0),
@@ -581,26 +584,28 @@ public final class MapScreen extends Screen {
                         0.0F, 1.0F, 0.0F, 1.0F);
             }
         }
+        return showingStale;
     }
 
-    private void drawOverview(GuiGraphicsExtractor graphics, long now) {
+    private boolean drawOverview(GuiGraphicsExtractor graphics, long now) {
         OverviewTextureManager.OverviewTexture overview = mapClient.overviews().textureFor(
                 selectedWorld, selectedDimension, now);
         if (overview == null) {
-            return;
+            return false;
         }
         double x0 = ViewportMath.blockToScreenX(overview.minX(), width / 2.0, centerX, pixelsPerBlock);
         double z0 = ViewportMath.blockToScreenZ(overview.minZ(), height / 2.0, centerZ, pixelsPerBlock);
         double x1 = ViewportMath.blockToScreenX(overview.maxX(), width / 2.0, centerX, pixelsPerBlock);
         double z1 = ViewportMath.blockToScreenZ(overview.maxZ(), height / 2.0, centerZ, pixelsPerBlock);
         if (x1 <= 0 || z1 <= 0 || x0 >= width || z0 >= height) {
-            return;
+            return false;
         }
         TextureHandle handle = minecraft.getTextureManager().getTexture(overview.textureId());
         graphics.blit(handle.textureView(), handle.sampler(),
                 (int) Math.round(x0), (int) Math.round(z0),
                 (int) Math.round(x1), (int) Math.round(z1),
                 0.0F, 1.0F, 0.0F, 1.0F);
+        return mapClient.overviews().isStale(selectedWorld, selectedDimension);
     }
 
     private void drawPlayerMarker(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {
@@ -662,7 +667,8 @@ public final class MapScreen extends Screen {
         return String.format(Locale.ROOT, "%.4fx", pixelsPerBlock);
     }
 
-    private void drawNotices(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight) {
+    private void drawNotices(GuiGraphicsExtractor graphics, int topBarHeight, int bottomBarHeight,
+                             boolean showingStale) {
         Font font = minecraft.font;
         if (!mapClient.isConfigured()) {
             drawSetupPanel(graphics, font);
@@ -671,35 +677,31 @@ public final class MapScreen extends Screen {
 
         String error = mapClient.lastError();
         if (mapClient.isMapServerOffline()) {
-            String text = MapRenderUtil.fitText(font, OFFLINE_NOTICE, width - 36);
-            int boxWidth = font.width(text) + 16;
-            int boxX = (width - boxWidth) / 2;
-            int boxY = topBarHeight + 7;
-            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE63A2A14);
-            graphics.outline(boxX, boxY, boxWidth, 16, 0xFFB07A2A);
-            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFFFDDA0, false);
+            drawNotice(graphics, font, topBarHeight, OFFLINE_NOTICE, 0xE63A2A14, 0xFFB07A2A, 0xFFFFDDA0);
+        } else if (showingStale) {
+            drawNotice(graphics, font, topBarHeight, STALE_NOTICE, 0xE63A2A14, 0xFFB07A2A, 0xFFFFDDA0);
         } else if (!error.isEmpty()) {
-            String text = MapRenderUtil.fitText(font, error, width - 36);
-            int boxWidth = font.width(text) + 16;
-            int boxX = (width - boxWidth) / 2;
-            int boxY = topBarHeight + 7;
-            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE63A1D24);
-            graphics.outline(boxX, boxY, boxWidth, 16, 0xFF8A3A45);
-            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFFFC4C4, false);
+            drawNotice(graphics, font, topBarHeight, error, 0xE63A1D24, 0xFF8A3A45, 0xFFFFC4C4);
         } else if (!mapClient.config().uploadEnabled) {
-            String text = "Uploads paused - showing the shared map read-only";
-            int boxWidth = font.width(text) + 16;
-            int boxX = (width - boxWidth) / 2;
-            int boxY = topBarHeight + 7;
-            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE61C2C40);
-            graphics.outline(boxX, boxY, boxWidth, 16, 0xFF3F5E80);
-            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFCFE2FF, false);
+            drawNotice(graphics, font, topBarHeight, "Uploads paused - showing the shared map read-only",
+                    0xE61C2C40, 0xFF3F5E80, 0xFFCFE2FF);
         }
         if (draggingMap) {
             String hint = "Release to drop the map";
             int hintWidth = font.width(hint);
             graphics.text(font, hint, (width - hintWidth) / 2, height - bottomBarHeight - 14, 0xFF9AA8B8, false);
         }
+    }
+
+    private void drawNotice(GuiGraphicsExtractor graphics, Font font, int topBarHeight,
+                            String message, int background, int border, int textColor) {
+        String text = MapRenderUtil.fitText(font, message, width - 36);
+        int boxWidth = font.width(text) + 16;
+        int boxX = (width - boxWidth) / 2;
+        int boxY = topBarHeight + 7;
+        graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, background);
+        graphics.outline(boxX, boxY, boxWidth, 16, border);
+        graphics.text(font, text, boxX + 8, boxY + 4, textColor, false);
     }
 
     private void drawSetupPanel(GuiGraphicsExtractor graphics, Font font) {

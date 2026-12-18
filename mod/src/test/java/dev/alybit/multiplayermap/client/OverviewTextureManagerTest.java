@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -52,6 +53,14 @@ class OverviewTextureManagerTest {
 
         int pending() {
             return tasks.size();
+        }
+
+        void runNext() {
+            tasks.removeFirst().run();
+        }
+
+        Runnable takeNext() {
+            return tasks.removeFirst();
         }
 
         void runAll() {
@@ -271,7 +280,7 @@ class OverviewTextureManagerTest {
         MapClient client = testClient();
         MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
         OverviewTextureManager.OverviewKey key = new OverviewTextureManager.OverviewKey("w", "d:dim");
-        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        String scope = client.cacheScope();
         cache.storeOverview(scope, key, validPng, "\"ov-etag\"", 32, 16, 0, 0, 512, 256);
 
         ManualExecutor work = new ManualExecutor();
@@ -288,6 +297,7 @@ class OverviewTextureManagerTest {
 
         assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
         work.runAll();
+        assertTrue(overviews.isStale("w", "d:dim"));
         OverviewTextureManager.OverviewTexture cached = overviews.textureFor("w", "d:dim", 1_000_000L);
         assertNotNull(cached, "cached overview must display without contacting the server");
         assertEquals(512, cached.maxX());
@@ -300,6 +310,7 @@ class OverviewTextureManagerTest {
         assertEquals(List.of("\"ov-etag\""), sentEtags);
         OverviewTextureManager.OverviewTexture still = overviews.textureFor("w", "d:dim", 1_001_000L);
         assertSame(cached.textureId(), still.textureId());
+        assertTrue(overviews.isStale("w", "d:dim"), "failed revalidation keeps the cached overview marked stale");
         assertEquals(512, still.maxX());
         assertTrue(factory.released.isEmpty());
         assertTrue(client.lastError().contains("reach map server"), client.lastError());
@@ -317,8 +328,9 @@ class OverviewTextureManagerTest {
         assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
         work.runAll();
         assertNotNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        assertFalse(overviews.isStale("w", "d:dim"));
         MapDiskCache.CachedOverview cached = cache.loadOverview(
-                MapDiskCache.serverScope(client.config().normalizedServerUrl()),
+                client.cacheScope(),
                 new OverviewTextureManager.OverviewKey("w", "d:dim"));
         assertNotNull(cached);
         assertArrayEquals(validPng, cached.png());
@@ -334,7 +346,7 @@ class OverviewTextureManagerTest {
         MapClient client = testClient();
         MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
         OverviewTextureManager.OverviewKey key = new OverviewTextureManager.OverviewKey("w", "d:dim");
-        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        String scope = client.cacheScope();
         cache.storeOverview(scope, key, new byte[]{1, 2, 3}, "\"bad\"", 32, 16, 0, 0, 512, 256);
 
         ManualExecutor work = new ManualExecutor();
@@ -352,6 +364,65 @@ class OverviewTextureManagerTest {
         assertEquals(1, calls.get());
         assertEquals(1, factory.created);
         assertEquals("\"fresh\"", cache.loadOverview(scope, key).etag());
+    }
+
+    @Test
+    void cachedOverviewStaysMarkedStaleAfterMissingOverview404() {
+        MapClient client = testClient();
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        OverviewTextureManager.OverviewKey key = new OverviewTextureManager.OverviewKey("w", "d:dim");
+        cache.storeOverview(client.cacheScope(), key, validPng, "\"ov-etag\"", 32, 16, 0, 0, 512, 256);
+
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run,
+                () -> 1_000_000L, (overviewKey, etag) -> {
+                    throw new MapApiClient.ApiException("No map data for this world and dimension", 404);
+                }, factory, cache);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runAll();
+        OverviewTextureManager.OverviewTexture cached = overviews.textureFor("w", "d:dim", 1_000_000L);
+        assertNotNull(cached);
+        assertTrue(overviews.isStale("w", "d:dim"));
+        work.runAll();
+
+        OverviewTextureManager.OverviewTexture still = overviews.textureFor("w", "d:dim", 1_001_000L);
+        assertSame(cached.textureId(), still.textureId(), "a 404 is quiet but does not establish freshness");
+        assertTrue(overviews.isStale("w", "d:dim"), "stale warning must remain when revalidation returns 404");
+        assertEquals("", client.lastError());
+        assertTrue(factory.released.isEmpty());
+    }
+
+    @Test
+    void obsoleteOverviewResponseDoesNotOverwriteNewerCacheAfterConfigChange() {
+        MapClient client = testClient();
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicInteger calls = new AtomicInteger();
+        OverviewTextureManager overviews = new OverviewTextureManager(client, work, Runnable::run,
+                () -> 1_000_000L, (key, etag) -> new MapApiClient.OverviewResult(200, validPng,
+                        "\"call-" + calls.incrementAndGet() + "\"", 32, 16, 0, 0, 512, 256),
+                factory, cache);
+
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runNext(); // disk miss schedules the old HTTP request
+        Runnable obsoleteRequest = work.takeNext();
+        assertEquals(0, work.pending());
+
+        MapConfig updated = client.config().copy();
+        updated.minimapZoom = 2.0;
+        client.updateConfig(updated);
+        overviews.clear(); // mirror MapClient.updateConfig clearing the attached manager's cache
+        assertNull(overviews.textureFor("w", "d:dim", 1_000_000L));
+        work.runAll();
+
+        obsoleteRequest.run(); // release the obsolete old-generation response afterwards
+        MapDiskCache.CachedOverview cached = cache.loadOverview(client.cacheScope(),
+                new OverviewTextureManager.OverviewKey("w", "d:dim"));
+        assertNotNull(cached);
+        assertEquals("\"call-1\"", cached.etag(), "obsolete response must not overwrite the newer cache entry");
     }
 
     @Test

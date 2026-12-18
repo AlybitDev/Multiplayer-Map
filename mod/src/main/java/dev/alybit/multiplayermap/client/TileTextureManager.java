@@ -97,6 +97,7 @@ public final class TileTextureManager {
         boolean loadingFromDisk;
         boolean diskChecked;
         boolean refreshRequested;
+        boolean verified;
         String serverScope = "";
         long lastUsed;
         long lastVerified;
@@ -160,7 +161,7 @@ public final class TileTextureManager {
                 return null;
             }
             entry = new Entry(key);
-            entry.serverScope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+            entry.serverScope = client.cacheScope();
             entry.lastUsed = nowMillis;
             entries.put(key, entry);
         }
@@ -184,6 +185,12 @@ public final class TileTextureManager {
             startFetch(entry, null, nowMillis);
         }
         return null;
+    }
+
+    /** True when the tile is showing a cached copy whose freshness has not been verified. */
+    boolean isStale(TileKey key) {
+        Entry entry = entries.get(key);
+        return entry != null && entry.state == State.LOADED && !entry.verified;
     }
 
     /** Forces loaded tiles to be revalidated on their next use (Refresh button). */
@@ -256,7 +263,6 @@ public final class TileTextureManager {
             } catch (RuntimeException e) {
                 cached = null;
                 LOGGER.debug("Ignoring invalid cached tile for {}: {}", key, e.getMessage());
-                cache.removeTile(scope, key);
             }
             MapDiskCache.CachedTile result = cached;
             callbackExecutor.execute(() -> applyDiskResult(key, entry, generation, result));
@@ -281,9 +287,6 @@ public final class TileTextureManager {
             identifier = textures.create(cached.png());
         } catch (RuntimeException e) {
             LOGGER.warn("Could not create cached tile texture for {}", key, e);
-            if (diskCache != null) {
-                diskCache.removeTile(entry.serverScope, key);
-            }
             if (!entry.inFlight && now >= entry.nextAttemptAt) {
                 startFetch(entry, null, now);
             }
@@ -292,6 +295,7 @@ public final class TileTextureManager {
         entry.textureId = identifier;
         entry.etag = cached.etag();
         entry.state = State.LOADED;
+        entry.verified = false;
         // Cached tiles stay visible offline but are unverified until the server answers.
         entry.lastVerified = 0L;
         entry.nextAttemptAt = 0L;
@@ -322,7 +326,7 @@ public final class TileTextureManager {
                     // texture: TextureManager.getTexture() falls back to a missing texture instead
                     // of throwing, so a header-only check is not enough.
                     validateTileImage(result.png());
-                    if (cache != null) {
+                    if (cache != null && client.generation() == generation) {
                         cache.storeTile(scope, key, result.png(), result.etag());
                     }
                 }
@@ -352,6 +356,7 @@ public final class TileTextureManager {
                 if (result.etag() != null) {
                     entry.etag = result.etag();
                 }
+                entry.verified = true;
                 entry.lastVerified = entry.refreshRequested ? 0L : now;
                 entry.nextAttemptAt = 0L;
                 entry.failures = 0;
@@ -374,6 +379,7 @@ public final class TileTextureManager {
             if (entry.state != State.LOADED) {
                 entry.state = State.ERROR;
             }
+            entry.verified = false;
             client.reportError("Could not load map tile image from server.");
             return;
         }
@@ -382,6 +388,7 @@ public final class TileTextureManager {
         entry.textureId = identifier;
         entry.etag = result.etag();
         entry.state = State.LOADED;
+        entry.verified = true;
         entry.lastVerified = entry.refreshRequested ? 0L : now;
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
@@ -407,6 +414,7 @@ public final class TileTextureManager {
         if (entry.state != State.LOADED) {
             entry.state = State.ERROR;
         }
+        entry.verified = false;
         evictIfNeeded();
         client.reportError(message);
     }

@@ -48,6 +48,8 @@ public final class MapClient {
     private volatile long serverClockOffsetMs;
     /** True after a connection failure or 5xx response until the server answers again. */
     private volatile boolean serverOffline;
+    /** True after the server explicitly rejects the configured credential (HTTP 401). */
+    private volatile boolean authDenied;
 
     private ClientLevel lastLevel;
     private String currentWorldKey = "";
@@ -139,8 +141,55 @@ public final class MapClient {
         return api != null && serverOffline;
     }
 
-    void updateServerReachability(boolean reachable) {
-        serverOffline = !reachable;
+    boolean isAuthDenied() {
+        return authDenied;
+    }
+
+    /** Cache namespace bound to the current server URL and credential. */
+    String cacheScope() {
+        MapConfig cfg = config;
+        return MapDiskCache.serverScope(cfg.normalizedServerUrl(), cfg.password);
+    }
+
+    private void handleServerStatus(long boundGeneration, int statusCode) {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft != null) {
+            minecraft.execute(() -> applyServerStatus(boundGeneration, statusCode));
+        } else {
+            applyServerStatus(boundGeneration, statusCode);
+        }
+    }
+
+    /** Applies a reachability update only when it belongs to the active configuration. */
+    void applyServerStatus(long boundGeneration, int statusCode) {
+        if (generation.get() != boundGeneration) {
+            return;
+        }
+        if (statusCode == 0 || statusCode >= 500) {
+            serverOffline = true;
+            return;
+        }
+        serverOffline = false;
+        if (statusCode == 401) {
+            if (!authDenied) {
+                authDenied = true;
+                clearAuthDeniedCache();
+            }
+            reportError("Incorrect map server password (HTTP 401).");
+        } else if ((statusCode >= 200 && statusCode < 300) || statusCode == 304) {
+            authDenied = false;
+        }
+    }
+
+    /** A rejected credential must not keep showing terrain it previously cached. */
+    private void clearAuthDeniedCache() {
+        MapDiskCache cache = diskCache;
+        String scope = cacheScope();
+        if (cache != null) {
+            executor.execute(() -> cache.removeScope(scope));
+        }
+        tiles.clear();
+        overviews.clear();
     }
 
     MapDiskCache diskCache() {
@@ -293,13 +342,15 @@ public final class MapClient {
     private void rebuildApi() {
         MapConfig cfg = config;
         serverOffline = false;
+        authDenied = false;
         if (!cfg.hasCredentials()) {
             api = null;
             configError = "Map server is not configured. Open Settings to enter the URL and password.";
             return;
         }
+        long boundGeneration = generation.get();
         try {
-            api = new MapApiClient(cfg, this::updateServerReachability);
+            api = new MapApiClient(cfg, statusCode -> handleServerStatus(boundGeneration, statusCode));
             configError = "";
         } catch (IllegalArgumentException e) {
             api = null;

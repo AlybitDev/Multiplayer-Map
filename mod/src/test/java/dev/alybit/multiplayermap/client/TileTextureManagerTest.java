@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -55,6 +56,14 @@ class TileTextureManagerTest {
 
         int pending() {
             return tasks.size();
+        }
+
+        void runNext() {
+            tasks.removeFirst().run();
+        }
+
+        Runnable takeNext() {
+            return tasks.removeFirst();
         }
 
         void runAll() {
@@ -331,6 +340,7 @@ class TileTextureManagerTest {
         work.runAll();
 
         assertSame(original, tiles.textureFor(key, 1_000_200L), "malformed bytes must not replace the old texture");
+        assertTrue(tiles.isStale(key), "a rejected replacement leaves the old texture marked stale");
         assertEquals(1, factory.created);
         assertTrue(factory.released.isEmpty());
         assertTrue(client.lastError().contains("tile"), client.lastError());
@@ -366,6 +376,7 @@ class TileTextureManagerTest {
 
         assertNull(offline.textureFor(key, 1_000_010L), "first use schedules the disk read");
         offlineWork.runAll();
+        assertTrue(offline.isStale(key), "disk-cached tiles are marked stale until the server verifies them");
         Identifier cached = offline.textureFor(key, 1_000_010L);
         assertNotNull(cached, "cached terrain must display without contacting the server");
         assertEquals(1, offlineFactory.created);
@@ -375,9 +386,10 @@ class TileTextureManagerTest {
         assertEquals(1, offlineCalls.get());
         assertEquals(List.of("\"etag-1\""), sentEtags);
         assertSame(cached, offline.textureFor(key, 1_000_020L), "failed revalidation keeps cached terrain");
+        assertTrue(offline.isStale(key), "failed revalidation must keep the cached-stale warning active");
         assertTrue(offlineFactory.released.isEmpty());
         assertTrue(client.lastError().contains("reach map server"), client.lastError());
-        assertNotNull(cache.loadTile(MapDiskCache.serverScope(client.config().normalizedServerUrl()), key));
+        assertNotNull(cache.loadTile(client.cacheScope(), key));
     }
 
     @Test
@@ -385,7 +397,7 @@ class TileTextureManagerTest {
         MapClient client = testClient();
         MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
         TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 3, 4);
-        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        String scope = client.cacheScope();
         cache.storeTile(scope, key, validPng, "\"disk-etag\"");
 
         ManualExecutor work = new ManualExecutor();
@@ -402,6 +414,7 @@ class TileTextureManagerTest {
 
         assertNull(tiles.textureFor(key, 1_000_000L));
         work.runAll();
+        assertTrue(tiles.isStale(key));
         Identifier cached = tiles.textureFor(key, 1_000_000L);
         assertNotNull(cached);
         assertEquals(1, factory.created);
@@ -410,6 +423,7 @@ class TileTextureManagerTest {
 
         assertEquals(1, calls.get());
         assertEquals(List.of("\"disk-etag\""), sentEtags);
+        assertFalse(tiles.isStale(key), "a 304 response verifies the cached tile");
         assertSame(cached, tiles.textureFor(key, 1_000_000L));
         assertEquals(0, work.pending(), "304 refreshes the revalidation deadline");
         assertTrue(factory.released.isEmpty());
@@ -422,7 +436,7 @@ class TileTextureManagerTest {
         Path cacheRoot = tempDir.resolve("cache");
         MapDiskCache cache = new MapDiskCache(cacheRoot);
         TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 0, 0);
-        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        String scope = client.cacheScope();
         cache.storeTile(scope, key, validPng, "\"old\"");
         Path cachedFile;
         try (Stream<Path> walk = Files.walk(cacheRoot)) {
@@ -445,6 +459,36 @@ class TileTextureManagerTest {
         assertEquals(1, calls.get(), "invalid cache entry must be replaced from the server");
         assertEquals(1, factory.created);
         assertEquals("\"fresh\"", cache.loadTile(scope, key).etag());
+    }
+
+    @Test
+    void obsoleteResponseDoesNotOverwriteNewerCachedTileAfterConfigChange() {
+        MapClient client = testClient();
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicInteger calls = new AtomicInteger();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, () -> 1_000_000L,
+                (tileKey, etag) -> new MapApiClient.TileResult(200, validPng,
+                        "\"call-" + calls.incrementAndGet() + "\""), factory, cache);
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 0, 0);
+
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runNext(); // disk miss schedules the old HTTP request
+        Runnable obsoleteRequest = work.takeNext();
+        assertEquals(0, work.pending());
+
+        MapConfig updated = client.config().copy();
+        updated.minimapZoom = 2.0;
+        client.updateConfig(updated); // same URL/credential, new generation
+        tiles.clear(); // mirror MapClient.updateConfig clearing the attached manager's memory cache
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runAll(); // new generation disk load and HTTP fetch complete and write the cache
+
+        obsoleteRequest.run(); // release the obsolete old-generation response afterwards
+        MapDiskCache.CachedTile cached = cache.loadTile(client.cacheScope(), key);
+        assertNotNull(cached);
+        assertEquals("\"call-1\"", cached.etag(), "obsolete response must not overwrite the newer cache entry");
     }
 
     @Test

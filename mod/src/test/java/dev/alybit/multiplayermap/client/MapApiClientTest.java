@@ -706,15 +706,15 @@ class MapApiClientTest {
     }
 
     @Test
-    void reachabilityListenerReportsOnlineAndOfflineContacts() throws Exception {
-        List<Boolean> states = new ArrayList<>();
+    void reachabilityListenerReportsStatusCodesIncludingAuthDenialAndOffline() throws Exception {
+        List<Integer> states = new ArrayList<>();
         MapApiClient online = new MapApiClient(config(base), Duration.ofSeconds(2), states::add);
         online.info();
-        assertEquals(List.of(true), states, "any HTTP response below 500 means the server is up");
+        assertEquals(List.of(200), states);
 
         MapApiClient unavailable = new MapApiClient(config(base + "/err503"), Duration.ofSeconds(2), states::add);
         assertThrows(MapApiClient.ApiException.class, unavailable::info);
-        assertEquals(List.of(true, false), states, "5xx responses count as offline");
+        assertEquals(List.of(200, 503), states, "5xx responses count as offline");
 
         int closedPort;
         try (ServerSocket socket = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
@@ -723,11 +723,11 @@ class MapApiClientTest {
         MapApiClient offline = new MapApiClient(config("http://127.0.0.1:" + closedPort),
                 Duration.ofSeconds(2), states::add);
         assertThrows(MapApiClient.ApiException.class, offline::info);
-        assertEquals(List.of(true, false, false), states, "connection failures count as offline");
+        assertEquals(List.of(200, 503, 0), states, "connection failures report status 0");
 
         MapApiClient unauthorized = new MapApiClient(config(base + "/err401"), Duration.ofSeconds(2), states::add);
         assertThrows(MapApiClient.ApiException.class, unauthorized::info);
-        assertEquals(List.of(true, false, false, true), states, "auth errors still mean the server is reachable");
+        assertEquals(List.of(200, 503, 0, 401), states, "auth errors expose their HTTP status");
     }
 
     @Test

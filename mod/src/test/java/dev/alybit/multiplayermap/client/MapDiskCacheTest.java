@@ -21,8 +21,8 @@ class MapDiskCacheTest {
     @TempDir
     Path tempDir;
 
-    private static final String SERVER_A = MapDiskCache.serverScope("https://a.example");
-    private static final String SERVER_B = MapDiskCache.serverScope("https://b.example");
+    private static final String SERVER_A = MapDiskCache.serverScope("https://a.example", "pw-a");
+    private static final String SERVER_B = MapDiskCache.serverScope("https://b.example", "pw-b");
 
     private static TileTextureManager.TileKey tile(int rx, int rz) {
         return new TileTextureManager.TileKey("w", "d:dim", rx, rz);
@@ -36,6 +36,31 @@ class MapDiskCacheTest {
         try (Stream<Path> walk = Files.walk(root)) {
             return walk.filter(Files::isRegularFile).toList();
         }
+    }
+
+    @Test
+    void cacheScopeChangesWithServerUrlAndCredential() {
+        String scope = MapDiskCache.serverScope("https://a.example", "password-one");
+        assertEquals(64, scope.length());
+        assertEquals(scope, MapDiskCache.serverScope("https://a.example", "password-one"));
+        assertFalse(scope.equals(MapDiskCache.serverScope("https://a.example", "password-two")),
+                "a replaced password must not read the previous cache");
+        assertFalse(scope.equals(MapDiskCache.serverScope("https://b.example", "password-one")),
+                "a different server must not read the previous cache");
+    }
+
+    @Test
+    void removeScopeDeletesOnlyThatServersCache() {
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        cache.storeTile(SERVER_A, tile(0, 0), new byte[]{1}, "\"a\"");
+        cache.storeOverview(SERVER_A, overview(), new byte[]{2}, "\"a\"", 16, 16, 0, 0, 16, 16);
+        cache.storeTile(SERVER_B, tile(0, 0), new byte[]{3}, "\"b\"");
+        cache.removeScope(SERVER_A);
+        assertNull(cache.loadTile(SERVER_A, tile(0, 0)));
+        assertNull(cache.loadOverview(SERVER_A, overview()));
+        assertNotNull(cache.loadTile(SERVER_B, tile(0, 0)), "other server scopes must remain cached");
+        cache.removeScope("not-a-scope");
+        assertNotNull(cache.loadTile(SERVER_B, tile(0, 0)));
     }
 
     @Test

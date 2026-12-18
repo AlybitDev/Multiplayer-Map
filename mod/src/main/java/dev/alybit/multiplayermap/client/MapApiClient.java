@@ -31,7 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -56,7 +56,7 @@ public final class MapApiClient {
     private final URI baseUri;
     private final String password;
     private final Duration requestTimeout;
-    private final Consumer<Boolean> reachabilityListener;
+    private final IntConsumer reachabilityListener;
     private final Gson gson = new Gson();
 
     public record ServerInfo(int protocol, long staleAfterSeconds, int tileSize, int chunkPixelsPerSide,
@@ -118,7 +118,7 @@ public final class MapApiClient {
     }
 
     /** Package-private constructor wiring server reachability updates into {@link MapClient}. */
-    MapApiClient(MapConfig config, Consumer<Boolean> reachabilityListener) {
+    MapApiClient(MapConfig config, IntConsumer reachabilityListener) {
         this(config, REQUEST_TIMEOUT, reachabilityListener);
     }
 
@@ -127,7 +127,7 @@ public final class MapApiClient {
         this(config, requestTimeout, null);
     }
 
-    MapApiClient(MapConfig config, Duration requestTimeout, Consumer<Boolean> reachabilityListener) {
+    MapApiClient(MapConfig config, Duration requestTimeout, IntConsumer reachabilityListener) {
         if (requestTimeout == null || requestTimeout.isNegative() || requestTimeout.isZero()) {
             throw new IllegalArgumentException("requestTimeout must be positive");
         }
@@ -545,7 +545,7 @@ public final class MapApiClient {
         try {
             response = http.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
         } catch (IOException e) {
-            notifyReachability(false);
+            notifyReachability(0);
             throw new ApiException("Can't reach map server: " + concise(e.getMessage()), 0);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -553,7 +553,7 @@ public final class MapApiClient {
         }
 
         int status = response.statusCode();
-        notifyReachability(status < 500);
+        notifyReachability(status);
         InputStream rawBody = response.body();
         if (status >= 300 && status != 304 && status < 400) {
             closeQuietly(rawBody);
@@ -617,12 +617,12 @@ public final class MapApiClient {
         return new HttpResult(status, responseBody, etag, contentType, null, response.headers());
     }
 
-    private void notifyReachability(boolean reachable) {
+    private void notifyReachability(int statusCode) {
         if (reachabilityListener == null) {
             return;
         }
         try {
-            reachabilityListener.accept(reachable);
+            reachabilityListener.accept(statusCode);
         } catch (RuntimeException ignored) {
             // Reachability reporting must never break a request.
         }

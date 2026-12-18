@@ -16,6 +16,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
@@ -81,9 +82,15 @@ final class MapDiskCache {
         this.pruneEveryStores = Math.max(0, pruneEveryStores);
     }
 
-    /** Stable filesystem namespace for one normalized map server URL. */
-    static String serverScope(String normalizedServerUrl) {
-        return Hashing.sha256Hex(normalizedServerUrl == null ? "" : normalizedServerUrl);
+    /**
+     * Stable filesystem namespace binding cached terrain to the map server URL and credential
+     * that obtained it. The password itself is never stored; only its one-way digest scope is
+     * used, so changing either the server or the password cannot read another cache.
+     */
+    static String serverScope(String normalizedServerUrl, String password) {
+        String url = normalizedServerUrl == null ? "" : normalizedServerUrl;
+        String credential = password == null ? "" : password;
+        return Hashing.sha256Hex(url + "\u0000" + credential);
     }
 
     CachedTile loadTile(String serverScope, TileTextureManager.TileKey key) {
@@ -111,7 +118,7 @@ final class MapDiskCache {
             return new CachedTile(png, etag);
         } catch (RuntimeException | IOException e) {
             LOGGER.debug("Ignoring corrupt cached tile {}: {}", path, e.getMessage());
-            deleteQuietly(path);
+            deleteIfUnchanged(path, data);
             return null;
         }
     }
@@ -130,18 +137,14 @@ final class MapDiskCache {
                 .putInt(etagBytes.length)
                 .put(etagBytes)
                 .put(png);
-        synchronized (writeLock) {
-            writeAtomically(path, buffer.array());
-            maybePruneLocked();
-        }
-    }
-
-    void removeTile(String serverScope, TileTextureManager.TileKey key) {
-        Path path = tilePath(serverScope, key);
-        if (path != null) {
+        try {
             synchronized (writeLock) {
-                deleteQuietly(path);
+                writeAtomically(path, buffer.array());
+                maybePruneLocked();
             }
+        } catch (RuntimeException e) {
+            // The disk cache is strictly best-effort; a cache fault must never fail the live map.
+            LOGGER.debug("Could not store cached tile {}: {}", path, e.getMessage());
         }
     }
 
@@ -181,7 +184,7 @@ final class MapDiskCache {
             return new CachedOverview(png, etag, width, height, minX, minZ, maxX, maxZ);
         } catch (RuntimeException | IOException e) {
             LOGGER.debug("Ignoring corrupt cached overview {}: {}", path, e.getMessage());
-            deleteQuietly(path);
+            deleteIfUnchanged(path, data);
             return null;
         }
     }
@@ -210,17 +213,27 @@ final class MapDiskCache {
                 .putLong(maxX)
                 .putLong(maxZ)
                 .put(png);
-        synchronized (writeLock) {
-            writeAtomically(path, buffer.array());
-            maybePruneLocked();
+        try {
+            synchronized (writeLock) {
+                writeAtomically(path, buffer.array());
+                maybePruneLocked();
+            }
+        } catch (RuntimeException e) {
+            LOGGER.debug("Could not store cached overview {}: {}", path, e.getMessage());
         }
     }
 
-    void removeOverview(String serverScope, OverviewTextureManager.OverviewKey key) {
-        Path path = overviewPath(serverScope, key);
-        if (path != null) {
-            synchronized (writeLock) {
-                deleteQuietly(path);
+    /** Removes every cached tile and overview for one server/credential scope. */
+    void removeScope(String serverScope) {
+        if (!validScope(serverScope)) {
+            return;
+        }
+        Path directory = root.resolve("servers").resolve(serverScope);
+        synchronized (writeLock) {
+            try (Stream<Path> walk = Files.walk(directory)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(MapDiskCache::deleteQuietly);
+            } catch (IOException | RuntimeException e) {
+                LOGGER.debug("Could not clear cached map data {}: {}", directory, e.getMessage());
             }
         }
     }
@@ -316,14 +329,25 @@ final class MapDiskCache {
             }
             long size = Files.size(path);
             if (size <= 0 || size > maxLength) {
-                LOGGER.debug("Removing invalid cached file {}", path);
-                deleteQuietly(path);
+                LOGGER.debug("Ignoring invalid cached file size {}", path);
                 return null;
             }
             return Files.readAllBytes(path);
         } catch (IOException e) {
             LOGGER.debug("Could not read cached file {}: {}", path, e.getMessage());
             return null;
+        }
+    }
+
+    private void deleteIfUnchanged(Path path, byte[] expected) {
+        synchronized (writeLock) {
+            try {
+                if (Files.isRegularFile(path) && Arrays.equals(Files.readAllBytes(path), expected)) {
+                    deleteQuietly(path);
+                }
+            } catch (IOException e) {
+                LOGGER.debug("Could not remove corrupt cached file {}: {}", path, e.getMessage());
+            }
         }
     }
 
@@ -383,11 +407,11 @@ final class MapDiskCache {
                     BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
                     files.add(new FileEntry(path, attributes.size(), attributes.lastModifiedTime().toMillis()));
                     totalBytes += attributes.size();
-                } catch (IOException ignored) {
+                } catch (IOException | RuntimeException ignored) {
                     // Entry disappeared or is unreadable; skip it.
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             LOGGER.debug("Could not scan map cache for pruning: {}", e.getMessage());
             return;
         }

@@ -3,6 +3,7 @@ package dev.alybit.multiplayermap.client;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MinimapZoomTest {
     @Test
@@ -43,6 +44,24 @@ class MinimapZoomTest {
         assertEquals(4, MinimapRenderer.coordinateLabelX(0, 36, 200));
         // A label wider than the screen still starts inside it.
         assertEquals(4, MinimapRenderer.coordinateLabelX(100, 250, 200));
+    }
+
+    @Test
+    void cachedNoticeBoundsStayFullyOnScreenIncludingPadding() {
+        // Review regression case: screen 240 high, 216 px minimap at y=4, line height 9.
+        MinimapRenderer.NoticeBounds bounds = MinimapRenderer.cachedNoticeBounds(
+                112, 240, 240, 9, true, 224, 4, 100);
+        assertEquals(0, bounds.y(), "top padding must remain visible");
+        assertEquals(2, bounds.textY());
+        assertTrue(bounds.y() + bounds.height() <= 240);
+        assertTrue(bounds.x() >= 0 && bounds.x() + bounds.width() <= 240);
+
+        // Wide near-edge label: the complete background/outline rectangle stays within the screen.
+        MinimapRenderer.NoticeBounds edge = MinimapRenderer.cachedNoticeBounds(
+                190, 240, 200, 9, false, 19, 32, 232);
+        assertTrue(edge.x() >= 0 && edge.y() >= 0);
+        assertTrue(edge.x() + edge.width() <= 240);
+        assertTrue(edge.y() + edge.height() <= 200);
     }
 
     @Test
