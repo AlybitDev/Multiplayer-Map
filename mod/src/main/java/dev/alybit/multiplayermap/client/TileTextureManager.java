@@ -94,7 +94,11 @@ public final class TileTextureManager {
         Identifier textureId;
         String etag;
         boolean inFlight;
+        boolean loadingFromDisk;
+        boolean diskChecked;
         boolean refreshRequested;
+        boolean verified;
+        String serverScope = "";
         long lastUsed;
         long lastVerified;
         long nextAttemptAt;
@@ -112,10 +116,11 @@ public final class TileTextureManager {
     private final LongSupplier clock;
     private final TileFetcher fetcher;
     private final TileFactory textures;
+    private final MapDiskCache diskCache;
 
     public TileTextureManager(MapClient client) {
         this(client, client.executor(), task -> Minecraft.getInstance().execute(task),
-                System::currentTimeMillis, null, minecraftTextureFactory());
+                System::currentTimeMillis, null, minecraftTextureFactory(), client.diskCache());
     }
 
     /** Shared GPU texture creation/release used by tile and overview texture caches. */
@@ -125,12 +130,19 @@ public final class TileTextureManager {
 
     TileTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,
                        LongSupplier clock, TileFetcher fetcher, TileFactory textures) {
+        this(client, workExecutor, callbackExecutor, clock, fetcher, textures, null);
+    }
+
+    TileTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,
+                       LongSupplier clock, TileFetcher fetcher, TileFactory textures,
+                       MapDiskCache diskCache) {
         this.client = client;
         this.workExecutor = workExecutor;
         this.callbackExecutor = callbackExecutor;
         this.clock = clock;
         this.fetcher = fetcher;
         this.textures = textures;
+        this.diskCache = diskCache;
     }
 
     /**
@@ -149,6 +161,7 @@ public final class TileTextureManager {
                 return null;
             }
             entry = new Entry(key);
+            entry.serverScope = client.cacheScope();
             entry.lastUsed = nowMillis;
             entries.put(key, entry);
         }
@@ -162,10 +175,22 @@ public final class TileTextureManager {
             return entry.textureId;
         }
 
-        if (!entry.inFlight && nowMillis >= entry.nextAttemptAt) {
+        if (diskCache != null && !entry.diskChecked && !entry.loadingFromDisk) {
+            entry.diskChecked = true;
+            startDiskLoad(entry);
+            return null;
+        }
+
+        if (!entry.inFlight && !entry.loadingFromDisk && nowMillis >= entry.nextAttemptAt) {
             startFetch(entry, null, nowMillis);
         }
         return null;
+    }
+
+    /** True when the tile is showing a cached copy whose freshness has not been verified. */
+    boolean isStale(TileKey key) {
+        Entry entry = entries.get(key);
+        return entry != null && entry.state == State.LOADED && !entry.verified;
     }
 
     /** Forces loaded tiles to be revalidated on their next use (Refresh button). */
@@ -218,6 +243,66 @@ public final class TileTextureManager {
         }
     }
 
+    private void startDiskLoad(Entry entry) {
+        MapDiskCache cache = diskCache;
+        if (cache == null) {
+            return;
+        }
+        long generation = client.generation();
+        entry.loadingFromDisk = true;
+        TileKey key = entry.key;
+        String scope = entry.serverScope;
+        workExecutor.execute(() -> {
+            MapDiskCache.CachedTile cached = null;
+            try {
+                cached = cache.loadTile(scope, key);
+                if (cached != null) {
+                    validateTilePng(cached.png());
+                    validateTileImage(cached.png());
+                }
+            } catch (RuntimeException e) {
+                cached = null;
+                LOGGER.debug("Ignoring invalid cached tile for {}: {}", key, e.getMessage());
+            }
+            MapDiskCache.CachedTile result = cached;
+            callbackExecutor.execute(() -> applyDiskResult(key, entry, generation, result));
+        });
+    }
+
+    private void applyDiskResult(TileKey key, Entry entry, long generation,
+                                 MapDiskCache.CachedTile cached) {
+        if (client.generation() != generation || entries.get(key) != entry) {
+            return;
+        }
+        entry.loadingFromDisk = false;
+        long now = clock.getAsLong();
+        if (cached == null) {
+            if (!entry.inFlight && now >= entry.nextAttemptAt) {
+                startFetch(entry, null, now);
+            }
+            return;
+        }
+        Identifier identifier;
+        try {
+            identifier = textures.create(cached.png());
+        } catch (RuntimeException e) {
+            LOGGER.warn("Could not create cached tile texture for {}", key, e);
+            if (!entry.inFlight && now >= entry.nextAttemptAt) {
+                startFetch(entry, null, now);
+            }
+            return;
+        }
+        entry.textureId = identifier;
+        entry.etag = cached.etag();
+        entry.state = State.LOADED;
+        entry.verified = false;
+        // Cached tiles stay visible offline but are unverified until the server answers.
+        entry.lastVerified = 0L;
+        entry.nextAttemptAt = 0L;
+        entry.failures = 0;
+        entry.refreshRequested = false;
+    }
+
     private void startFetch(Entry entry, String etag, long nowMillis) {
         MapApiClient api = client.api();
         if (fetcher == null && api == null) {
@@ -226,6 +311,8 @@ public final class TileTextureManager {
         long generation = client.generation();
         entry.inFlight = true;
         TileKey key = entry.key;
+        String scope = entry.serverScope;
+        MapDiskCache cache = diskCache;
         TileFetcher fetch = fetcher != null
                 ? fetcher
                 : (tileKey, tileEtag) -> api.fetchTile(tileKey.world(), tileKey.dimension(),
@@ -239,6 +326,9 @@ public final class TileTextureManager {
                     // texture: TextureManager.getTexture() falls back to a missing texture instead
                     // of throwing, so a header-only check is not enough.
                     validateTileImage(result.png());
+                    if (cache != null && client.generation() == generation) {
+                        cache.storeTile(scope, key, result.png(), result.etag());
+                    }
                 }
                 callbackExecutor.execute(() -> applyResult(key, entry, generation, result));
             } catch (RuntimeException e) {
@@ -266,6 +356,7 @@ public final class TileTextureManager {
                 if (result.etag() != null) {
                     entry.etag = result.etag();
                 }
+                entry.verified = true;
                 entry.lastVerified = entry.refreshRequested ? 0L : now;
                 entry.nextAttemptAt = 0L;
                 entry.failures = 0;
@@ -288,6 +379,7 @@ public final class TileTextureManager {
             if (entry.state != State.LOADED) {
                 entry.state = State.ERROR;
             }
+            entry.verified = false;
             client.reportError("Could not load map tile image from server.");
             return;
         }
@@ -296,6 +388,7 @@ public final class TileTextureManager {
         entry.textureId = identifier;
         entry.etag = result.etag();
         entry.state = State.LOADED;
+        entry.verified = true;
         entry.lastVerified = entry.refreshRequested ? 0L : now;
         entry.nextAttemptAt = 0L;
         entry.failures = 0;
@@ -321,6 +414,7 @@ public final class TileTextureManager {
         if (entry.state != State.LOADED) {
             entry.state = State.ERROR;
         }
+        entry.verified = false;
         evictIfNeeded();
         client.reportError(message);
     }

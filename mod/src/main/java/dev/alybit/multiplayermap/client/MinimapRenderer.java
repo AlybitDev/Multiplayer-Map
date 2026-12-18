@@ -24,6 +24,13 @@ public final class MinimapRenderer {
     private static final int LABEL_BACKGROUND = 0xB80B1016;
     private static final int LABEL_TEXT = 0xFFE8EDF2;
     private static final int NORTH_TEXT = 0xFFFFD866;
+    private static final int NOTICE_BACKGROUND = 0xCC3A2A14;
+    private static final int NOTICE_BORDER = 0xFFB07A2A;
+    private static final int NOTICE_TEXT = 0xFFFFDDA0;
+    static final String CACHED_NOTICE = "cached - not up to date";
+
+    record NoticeBounds(int x, int y, int width, int height, int textX, int textY) {
+    }
 
     public static void render(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
                               int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
@@ -61,6 +68,7 @@ public final class MinimapRenderer {
 
         String world = mapClient.currentWorldKey();
         String dimension = mapClient.currentDimensionKey();
+        boolean showingStale = false;
         if (mapClient.isConfigured() && !world.isEmpty() && !dimension.isEmpty()) {
             double blocksX = pixelsPerBlock;
             double halfBlocks = (size / 2.0) / blocksX;
@@ -82,9 +90,11 @@ public final class MinimapRenderer {
                     if (tileX1 <= x || tileY1 <= y || tileX0 >= right || tileY0 >= bottom) {
                         continue;
                     }
-                    Identifier texture = mapClient.tiles().textureFor(
-                            new TileTextureManager.TileKey(world, dimension, rx, rz), now);
+                    TileTextureManager.TileKey key =
+                            new TileTextureManager.TileKey(world, dimension, rx, rz);
+                    Identifier texture = mapClient.tiles().textureFor(key, now);
                     if (texture != null) {
+                        showingStale |= mapClient.tiles().isStale(key);
                         TextureHandle handle = Minecraft.getInstance().getTextureManager().getTexture(texture);
                         graphics.blit(handle.textureView(), handle.sampler(),
                                 (int) Math.round(tileX0), (int) Math.round(tileY0),
@@ -113,19 +123,64 @@ public final class MinimapRenderer {
         MapRenderUtil.drawPlayerArrow(graphics, centerX, centerY, player.getYRot());
 
         if (drawCoords) {
+            int screenWidth = graphics.guiWidth();
+            int availableHeight = graphics.guiHeight();
             String coords = MapRenderUtil.fitText(font,
                     formatCoords(player.getBlockX(), player.getBlockY(), player.getBlockZ()),
-                    Math.max(1, graphics.guiWidth() - 8));
+                    Math.max(1, screenWidth - 8));
             int width = font.width(coords);
-            int labelX = coordinateLabelX(centerX, width, graphics.guiWidth());
-            int availableHeight = graphics.guiHeight();
-            int labelY = (bottom + 16 <= availableHeight) ? bottom + 4 : y - 13;
+            int labelX = coordinateLabelX(centerX, width, screenWidth);
+            boolean coordsBelowMinimap = bottom + 16 <= availableHeight;
+            int labelY = coordsBelowMinimap ? bottom + 4 : y - 13;
             if (labelY < 0) {
                 labelY = y + 4;
             }
             graphics.fill(labelX - 3, labelY - 2, labelX + width + 3, labelY + font.lineHeight + 1, LABEL_BACKGROUND);
             graphics.text(font, coords, labelX, labelY, LABEL_TEXT, false);
+            if (mapClient.isMapServerOffline() || showingStale) {
+                drawCachedNotice(graphics, font, centerX, screenWidth, availableHeight,
+                        coordsBelowMinimap, labelY, y);
+            }
         }
+    }
+
+    /** Shows that offline terrain comes from the local cache and may be stale. */
+    private static void drawCachedNotice(GuiGraphicsExtractor graphics, Font font,
+                                         int centerX, int screenWidth, int screenHeight,
+                                         boolean coordsBelowMinimap, int coordsLabelY, int minimapY) {
+        String text = MapRenderUtil.fitText(font, CACHED_NOTICE, Math.max(1, screenWidth - 8));
+        int width = font.width(text);
+        NoticeBounds bounds = cachedNoticeBounds(centerX, screenWidth, screenHeight, font.lineHeight,
+                coordsBelowMinimap, coordsLabelY, minimapY, width);
+        graphics.fill(bounds.x(), bounds.y(), bounds.x() + bounds.width(), bounds.y() + bounds.height(),
+                NOTICE_BACKGROUND);
+        graphics.outline(bounds.x(), bounds.y(), bounds.width(), bounds.height(), NOTICE_BORDER);
+        graphics.text(font, text, bounds.textX(), bounds.textY(), NOTICE_TEXT, false);
+    }
+
+    /** Complete notice rectangle, clamped so both its outline and text stay on screen. */
+    static NoticeBounds cachedNoticeBounds(int centerX, int screenWidth, int screenHeight,
+                                           int lineHeight, boolean coordsBelowMinimap,
+                                           int coordsLabelY, int minimapY, int textWidth) {
+        int labelX = coordinateLabelX(centerX, textWidth, screenWidth);
+        int gap = 4;
+        int noticeY;
+        if (coordsBelowMinimap) {
+            noticeY = coordsLabelY + lineHeight + gap;
+            if (noticeY + lineHeight + 2 > screenHeight) {
+                noticeY = minimapY - lineHeight - gap - 2;
+            }
+        } else {
+            noticeY = coordsLabelY - lineHeight - gap;
+            if (noticeY < 0) {
+                noticeY = coordsLabelY + lineHeight + gap;
+            }
+        }
+        int minY = 2;
+        int maxY = Math.max(minY, screenHeight - lineHeight - 2);
+        noticeY = Math.max(minY, Math.min(maxY, noticeY));
+        return new NoticeBounds(labelX - 3, noticeY - 2, textWidth + 6, lineHeight + 3,
+                labelX, noticeY);
     }
 
     /** Coordinate label shown under the minimap. */
