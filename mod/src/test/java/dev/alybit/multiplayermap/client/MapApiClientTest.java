@@ -16,6 +16,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.time.Duration;
@@ -90,6 +91,9 @@ class MapApiClientTest {
         } else if (path.startsWith("/err401/")) {
             mode = "err401";
             path = path.substring("/err401".length());
+        } else if (path.startsWith("/err503/")) {
+            mode = "err503";
+            path = path.substring("/err503".length());
         } else if (path.startsWith("/redirect/")) {
             mode = "redirect";
             path = path.substring("/redirect".length());
@@ -166,6 +170,10 @@ class MapApiClientTest {
         switch (mode) {
             case "err401" -> {
                 respond(exchange, 401, "application/json", "{\"ok\":false,\"error\":\"Unauthorized\"}");
+                return;
+            }
+            case "err503" -> {
+                respond(exchange, 503, "application/json", "{\"ok\":false,\"error\":\"Unavailable\"}");
                 return;
             }
             case "redirect" -> {
@@ -695,6 +703,31 @@ class MapApiClientTest {
         MapApiClient badJson = new MapApiClient(config(base + "/badjson"));
         MapApiClient.ApiException error = assertThrows(MapApiClient.ApiException.class, badJson::info);
         assertTrue(error.getMessage().contains("Invalid response"));
+    }
+
+    @Test
+    void reachabilityListenerReportsOnlineAndOfflineContacts() throws Exception {
+        List<Boolean> states = new ArrayList<>();
+        MapApiClient online = new MapApiClient(config(base), Duration.ofSeconds(2), states::add);
+        online.info();
+        assertEquals(List.of(true), states, "any HTTP response below 500 means the server is up");
+
+        MapApiClient unavailable = new MapApiClient(config(base + "/err503"), Duration.ofSeconds(2), states::add);
+        assertThrows(MapApiClient.ApiException.class, unavailable::info);
+        assertEquals(List.of(true, false), states, "5xx responses count as offline");
+
+        int closedPort;
+        try (ServerSocket socket = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            closedPort = socket.getLocalPort();
+        }
+        MapApiClient offline = new MapApiClient(config("http://127.0.0.1:" + closedPort),
+                Duration.ofSeconds(2), states::add);
+        assertThrows(MapApiClient.ApiException.class, offline::info);
+        assertEquals(List.of(true, false, false), states, "connection failures count as offline");
+
+        MapApiClient unauthorized = new MapApiClient(config(base + "/err401"), Duration.ofSeconds(2), states::add);
+        assertThrows(MapApiClient.ApiException.class, unauthorized::info);
+        assertEquals(List.of(true, false, false, true), states, "auth errors still mean the server is reachable");
     }
 
     @Test

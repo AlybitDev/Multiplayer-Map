@@ -28,6 +28,7 @@ public final class MapScreen extends Screen {
     private static final double WORLD_LIMIT = 30_000_000.0;
     private static final double PAN_STEP_PIXELS = 72.0;
     private static final String DEFAULT_DIMENSION = "minecraft:overworld";
+    static final String OFFLINE_NOTICE = "Map server offline - showing cached tiles (not up to date)";
 
     private final MapClient mapClient;
 
@@ -669,7 +670,15 @@ public final class MapScreen extends Screen {
         }
 
         String error = mapClient.lastError();
-        if (!error.isEmpty()) {
+        if (mapClient.isMapServerOffline()) {
+            String text = MapRenderUtil.fitText(font, OFFLINE_NOTICE, width - 36);
+            int boxWidth = font.width(text) + 16;
+            int boxX = (width - boxWidth) / 2;
+            int boxY = topBarHeight + 7;
+            graphics.fill(boxX, boxY, boxX + boxWidth, boxY + 16, 0xE63A2A14);
+            graphics.outline(boxX, boxY, boxWidth, 16, 0xFFB07A2A);
+            graphics.text(font, text, boxX + 8, boxY + 4, 0xFFFFDDA0, false);
+        } else if (!error.isEmpty()) {
             String text = MapRenderUtil.fitText(font, error, width - 36);
             int boxWidth = font.width(text) + 16;
             int boxX = (width - boxWidth) / 2;

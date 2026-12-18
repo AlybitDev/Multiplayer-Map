@@ -24,6 +24,10 @@ public final class MinimapRenderer {
     private static final int LABEL_BACKGROUND = 0xB80B1016;
     private static final int LABEL_TEXT = 0xFFE8EDF2;
     private static final int NORTH_TEXT = 0xFFFFD866;
+    private static final int NOTICE_BACKGROUND = 0xCC3A2A14;
+    private static final int NOTICE_BORDER = 0xFFB07A2A;
+    private static final int NOTICE_TEXT = 0xFFFFDDA0;
+    static final String CACHED_NOTICE = "cached - not up to date";
 
     public static void render(GuiGraphicsExtractor graphics, MapClient mapClient, LocalPlayer player,
                               int x, int y, int size, double pixelsPerBlock, boolean drawCoords) {
@@ -113,19 +117,52 @@ public final class MinimapRenderer {
         MapRenderUtil.drawPlayerArrow(graphics, centerX, centerY, player.getYRot());
 
         if (drawCoords) {
+            int screenWidth = graphics.guiWidth();
+            int availableHeight = graphics.guiHeight();
             String coords = MapRenderUtil.fitText(font,
                     formatCoords(player.getBlockX(), player.getBlockY(), player.getBlockZ()),
-                    Math.max(1, graphics.guiWidth() - 8));
+                    Math.max(1, screenWidth - 8));
             int width = font.width(coords);
-            int labelX = coordinateLabelX(centerX, width, graphics.guiWidth());
-            int availableHeight = graphics.guiHeight();
-            int labelY = (bottom + 16 <= availableHeight) ? bottom + 4 : y - 13;
+            int labelX = coordinateLabelX(centerX, width, screenWidth);
+            boolean coordsBelowMinimap = bottom + 16 <= availableHeight;
+            int labelY = coordsBelowMinimap ? bottom + 4 : y - 13;
             if (labelY < 0) {
                 labelY = y + 4;
             }
             graphics.fill(labelX - 3, labelY - 2, labelX + width + 3, labelY + font.lineHeight + 1, LABEL_BACKGROUND);
             graphics.text(font, coords, labelX, labelY, LABEL_TEXT, false);
+            if (mapClient.isMapServerOffline()) {
+                drawCachedNotice(graphics, font, centerX, screenWidth, availableHeight,
+                        coordsBelowMinimap, labelY, y);
+            }
         }
+    }
+
+    /** Shows that offline terrain comes from the local cache and may be stale. */
+    private static void drawCachedNotice(GuiGraphicsExtractor graphics, Font font,
+                                         int centerX, int screenWidth, int screenHeight,
+                                         boolean coordsBelowMinimap, int coordsLabelY, int minimapY) {
+        String text = MapRenderUtil.fitText(font, CACHED_NOTICE, Math.max(1, screenWidth - 8));
+        int width = font.width(text);
+        int labelX = coordinateLabelX(centerX, width, screenWidth);
+        int gap = 4;
+        int noticeY;
+        if (coordsBelowMinimap) {
+            noticeY = coordsLabelY + font.lineHeight + gap;
+            if (noticeY + font.lineHeight + 2 > screenHeight) {
+                noticeY = minimapY - font.lineHeight - gap - 2;
+            }
+        } else {
+            noticeY = coordsLabelY - font.lineHeight - gap;
+            if (noticeY < 0) {
+                noticeY = coordsLabelY + font.lineHeight + gap;
+            }
+        }
+        noticeY = Math.max(0, Math.min(screenHeight - font.lineHeight - 2, noticeY));
+        graphics.fill(labelX - 3, noticeY - 2, labelX + width + 3, noticeY + font.lineHeight + 1,
+                NOTICE_BACKGROUND);
+        graphics.outline(labelX - 3, noticeY - 2, width + 6, font.lineHeight + 3, NOTICE_BORDER);
+        graphics.text(font, text, labelX, noticeY, NOTICE_TEXT, false);
     }
 
     /** Coordinate label shown under the minimap. */

@@ -29,6 +29,7 @@ A **shared world map for Minecraft multiplayer**. It works like a collaborative 
 - **Automatic stale refresh** — the server has a stale-after limit (default 6 hours); the client refresh interval (default 6 hours) can shorten it. The effective age is `min(client refresh, server stale-after)`. Loaded chunks are re-checked when they become stale and re-uploaded even if you stand still; chunks you walk back into are refreshed after a quick freshness query. Terrain edits are picked up by periodic re-scans (default every 5 minutes).
 - **Multi-world and dimensions** — the map world ID is derived with a hash of the full identity so distinct servers and singleplayer saves never merge into one map: multiplayer servers use the server address, and singleplayer worlds combine your player profile UUID with the save folder name. Overworld, Nether, End and custom dimensions are separate map layers; the map opens on your current dimension, the dimension button cycles through dimensions known for the selected world, and the **World** button lets you pick any world stored on the map server without leaving Minecraft. You can override the world key with `worldIdOverride` if needed.
 - **Built-in web viewer** — served by the map server at `/`. Sign in with the same password, pick a world/dimension, pan/zoom, fit to the full explored area, and watch new tiles appear. When zoomed far out, or when Fit needs more tiles than the normal request budget, the viewer draws a cached overview image of the explored regions instead of flooding the server with tile requests. No external assets, scripts or trackers.
+- **Offline cached map** — tiles and overviews you have viewed are saved locally under `config/multiplayermap-cache/` (scoped to the map server URL, bounded in size, corrupt entries removed). If the map server is unreachable, the minimap and fullscreen map keep showing cached terrain after a restart and say clearly that it is cached and not up to date (minimap notice and fullscreen banner). Cached copies revalidate automatically when the server returns; uploads and browsing other worlds resume then too.
 - **Hardened server** — bearer-token auth compared in constant time, request body limits before and after gzip decompression, strict validation, Base64URL directory names (no path traversal), no client-supplied timestamps, no secrets logged. See [SECURITY.md](SECURITY.md).
 
 ## Quick start
@@ -54,8 +55,8 @@ The map server is published on `127.0.0.1:8787` (override with `MPMAP_HOST_PORT`
 
 ```bash
 ./gradlew :server:fatJar
-# server/build/libs/multiplayer-map-server-0.1.3-all.jar
-MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.3-all.jar \
+# server/build/libs/multiplayer-map-server-0.1.4-all.jar
+MPMAP_PASSWORD='a-long-random-password' java -jar server/build/libs/multiplayer-map-server-0.1.4-all.jar \
   --data-dir ./data
 ```
 
@@ -66,7 +67,7 @@ printf '%s' 'a-long-random-password' | sha256sum
 cp server/config.example.json server/config.json
 # Edit server/config.json and replace passwordSha256 with the 64-char digest printed above.
 # The example ships with a deliberately invalid placeholder, so the server refuses to start until you set it.
-java -jar server/build/libs/multiplayer-map-server-0.1.3-all.jar --config server/config.json
+java -jar server/build/libs/multiplayer-map-server-0.1.4-all.jar --config server/config.json
 ```
 
 > **Put the server behind HTTPS before exposing it to the internet.** The server itself speaks HTTP; use a reverse proxy such as Caddy:
@@ -87,10 +88,10 @@ Build it (or download the jar from a release / CI artifact):
 
 ```bash
 ./gradlew :mod:build
-# mod/build/libs/multiplayer-map-mod-0.1.3.jar
+# mod/build/libs/multiplayer-map-mod-0.1.4.jar
 ```
 
-Put `multiplayer-map-mod-0.1.3.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
+Put `multiplayer-map-mod-0.1.4.jar` in your Minecraft `mods/` folder together with **Fabric API** for Minecraft 26.4. No other mods are needed, and nothing needs to be installed on the Minecraft server.
 
 ### 3. Configure the client
 
@@ -205,6 +206,7 @@ The requirement "if you walk in a region it needs to be sent again if it is some
 - Tile / region: 256×256 blocks = 16×16 chunks, 1 pixel per block, row-major north→south, west→east.
 - Chunk payload: 1024 bytes RGBA (16×16 pixels, R,G,B,A), Base64-encoded in JSON. Alpha 0 means no data.
 - Colours come from Minecraft's map palette for the top non-air block with a map colour, with a small north/west height-based shading factor. In ceiling dimensions (such as the Nether) the capture skips the solid bedrock/netherrack roof above the first open air gap and maps the top visible block below it (cave floor, lava or structures) instead of the flat roof; this also follows the dimension's actual height range rather than a fixed Y offset.
+- **Client offline cache:** `config/multiplayermap-cache/servers/<sha256(server-url)>/{tiles,overviews}/` stores validated tile and overview PNGs with their ETags using atomic writes. The cache is scoped per map server URL so changing servers never mixes cached maps, periodically pruned to a 4096-file / 256 MiB budget (oldest files first), and safe to delete at any time. Corrupt entries are removed and refetched when the server is reachable.
 - On disk, each region is one fixed-size binary file (~260 KiB): header `MPM1`, then 256 entries of `present(1) + updatedAt(8) + hash(8) + pixels(1024)`, big-endian. World and dimension directory names are Base64URL-encoded UTF-8 so unvalidated strings never touch the filesystem. Writes go to a temp file, are forced to disk, and atomically renamed. The data directory must support atomic file replacement (for example ext4, xfs, btrfs, APFS or NTFS); uploads fail with 500 rather than silently using a non-atomic fallback if the filesystem does not support it.
 - Full protocol details and `curl` examples: [`docs/http-api.md`](docs/http-api.md).
 
@@ -225,14 +227,14 @@ Requirements: JDK 25. The Gradle wrapper downloads Gradle 9.9 and dependencies.
 ```bash
 ./gradlew build          # compile everything + run all tests + build mod and server jars
 ./gradlew test           # tests only (common, server, mod)
-./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.3-all.jar
+./gradlew :server:fatJar # server/build/libs/multiplayer-map-server-0.1.4-all.jar
 ./gradlew :mod:runClient # Minecraft 26.4 dev client with the mod
 ```
 
 Outputs:
 
-- `mod/build/libs/multiplayer-map-mod-0.1.3.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
-- `server/build/libs/multiplayer-map-server-0.1.3-all.jar` — runnable server with dependencies and bundled web viewer
+- `mod/build/libs/multiplayer-map-mod-0.1.4.jar` — mod jar (includes the shared `common` classes, no extra library mod needed)
+- `server/build/libs/multiplayer-map-server-0.1.4-all.jar` — runnable server with dependencies and bundled web viewer
 - `server/build/install/multiplayer-map-server/` — application distribution via `./gradlew :server:installDist`
 
 Docker image build: `docker build -t multiplayer-map-server:local .` (the Docker build excludes the Fabric module, so it only compiles `common` and `server`).
@@ -257,7 +259,7 @@ scripts/                Dev-only asset generator for the icon and player marker
 
 - `common`: coordinate math for negative coordinates, world-border bounds, validation, RGBA↔ARGB conversion, hashing, viewport math.
 - `server`: config precedence/validation and constructor bounds, region persistence/reloads/corruption detection, overwrite/bounds accounting, concurrent same-region updates, partial multi-region failure + retry consistency, cache invalidation + overlapping-build races for tiles and overviews, coherent overview bounds snapshots, transparent/cleared chunks, PNG tile composition and ETags, overview rendering and bounds headers, strict complete-body gzip validation, HTTP integration tests against an ephemeral `MapServer` (auth/token format with matching digests, methods, raw/decompressed body limits, Content-Type parameters, stale/bounds metadata, freshness validation, 304s, partial-write error handling, overview conditional requests, error responses).
-- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, hashed world ID derivation, API client parsing/auth/gzip/304/redirect/2xx-body-error handling against loopback stubs, HTTPS enforcement with loopback exception and opt-in, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom/preview coverage, minimap coordinate formatting, minimap zoom/size slider mapping, ceiling-dimension column sampling for Nether cave floors/roof fallback, fullscreen map overview threshold and zoom formatting, overview cache validation/revalidation/flicker-free invalidation, deterministic upload/freshness scheduling and guard tests, 413 batch shrink/retry, texture cache admission/current-frame protection and stale-completion tests.
+- `mod`: config sanitization/round-trip/corrupt-file recovery/backup failures/save-failure propagation, hashed world ID derivation, API client parsing/auth/gzip/304/redirect/2xx-body-error handling against loopback stubs, HTTPS enforcement with loopback exception and opt-in, response size boundary, stalled body deadline and 429 preservation, tile PNG header + full decode validation, minimap zoom/preview coverage, minimap coordinate formatting, minimap zoom/size slider mapping, ceiling-dimension column sampling for Nether cave floors/roof fallback, offline disk cache round-trip/atomic writes/corrupt cleanup/pruning/scoping, cached tile/overview display and revalidation after restart, reachability/offline notices, fullscreen map overview threshold and zoom formatting, overview cache validation/revalidation/flicker-free invalidation, deterministic upload/freshness scheduling and guard tests, 413 batch shrink/retry, texture cache admission/current-frame protection and stale-completion tests.
 
 ## Contributing and CodeRabbit
 
@@ -267,7 +269,7 @@ All changes go through pull requests — `main` is protected, CI must pass, and 
 
 ## Releases
 
-Pushing a tag like `v0.1.3` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
+Pushing a tag like `v0.1.4` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the project, attaches the mod jar, runnable server jar and `SHA256SUMS.txt` to a GitHub Release.
 
 ## License
 

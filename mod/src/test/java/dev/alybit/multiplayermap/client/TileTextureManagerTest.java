@@ -8,6 +8,8 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -17,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -331,5 +334,134 @@ class TileTextureManagerTest {
         assertEquals(1, factory.created);
         assertTrue(factory.released.isEmpty());
         assertTrue(client.lastError().contains("tile"), client.lastError());
+    }
+
+    @Test
+    void cachedTileLoadsFromDiskWithoutServerAndStaysVisibleWhenRevalidationFails() {
+        MapClient client = testClient();
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 1, 2);
+
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        TileTextureManager online = new TileTextureManager(client, work, Runnable::run, clock::get,
+                (tileKey, etag) -> new MapApiClient.TileResult(200, validPng, "\"etag-1\""),
+                factory, cache);
+        assertNull(online.textureFor(key, 1_000_000L));
+        work.runAll();
+        assertNotNull(online.textureFor(key, 1_000_000L));
+        assertEquals(1, factory.created);
+
+        ManualExecutor offlineWork = new ManualExecutor();
+        FakeFactory offlineFactory = new FakeFactory();
+        List<String> sentEtags = new ArrayList<>();
+        AtomicInteger offlineCalls = new AtomicInteger();
+        TileTextureManager offline = new TileTextureManager(client, offlineWork, Runnable::run, clock::get,
+                (tileKey, etag) -> {
+                    sentEtags.add(etag);
+                    offlineCalls.incrementAndGet();
+                    throw new MapApiClient.ApiException("Can't reach map server: offline", 0);
+                }, offlineFactory, cache);
+
+        assertNull(offline.textureFor(key, 1_000_010L), "first use schedules the disk read");
+        offlineWork.runAll();
+        Identifier cached = offline.textureFor(key, 1_000_010L);
+        assertNotNull(cached, "cached terrain must display without contacting the server");
+        assertEquals(1, offlineFactory.created);
+        assertEquals(1, offlineWork.pending(), "the cached tile is revalidated in the background");
+        offlineWork.runAll();
+
+        assertEquals(1, offlineCalls.get());
+        assertEquals(List.of("\"etag-1\""), sentEtags);
+        assertSame(cached, offline.textureFor(key, 1_000_020L), "failed revalidation keeps cached terrain");
+        assertTrue(offlineFactory.released.isEmpty());
+        assertTrue(client.lastError().contains("reach map server"), client.lastError());
+        assertNotNull(cache.loadTile(MapDiskCache.serverScope(client.config().normalizedServerUrl()), key));
+    }
+
+    @Test
+    void cachedTileRevalidatesWithStoredEtagAnd304KeepsTexture() {
+        MapClient client = testClient();
+        MapDiskCache cache = new MapDiskCache(tempDir.resolve("cache"));
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 3, 4);
+        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        cache.storeTile(scope, key, validPng, "\"disk-etag\"");
+
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        AtomicInteger calls = new AtomicInteger();
+        List<String> sentEtags = new ArrayList<>();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, clock::get,
+                (tileKey, etag) -> {
+                    sentEtags.add(etag);
+                    calls.incrementAndGet();
+                    return new MapApiClient.TileResult(304, null, "\"disk-etag\"");
+                }, factory, cache);
+
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runAll();
+        Identifier cached = tiles.textureFor(key, 1_000_000L);
+        assertNotNull(cached);
+        assertEquals(1, factory.created);
+        assertEquals(1, work.pending());
+        work.runAll();
+
+        assertEquals(1, calls.get());
+        assertEquals(List.of("\"disk-etag\""), sentEtags);
+        assertSame(cached, tiles.textureFor(key, 1_000_000L));
+        assertEquals(0, work.pending(), "304 refreshes the revalidation deadline");
+        assertTrue(factory.released.isEmpty());
+        assertEquals(1, factory.created);
+    }
+
+    @Test
+    void corruptCachedTileIsRemovedAndRefetched() throws IOException {
+        MapClient client = testClient();
+        Path cacheRoot = tempDir.resolve("cache");
+        MapDiskCache cache = new MapDiskCache(cacheRoot);
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 0, 0);
+        String scope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
+        cache.storeTile(scope, key, validPng, "\"old\"");
+        Path cachedFile;
+        try (Stream<Path> walk = Files.walk(cacheRoot)) {
+            cachedFile = walk.filter(Files::isRegularFile).findFirst().orElseThrow();
+        }
+        Files.write(cachedFile, new byte[]{1, 2, 3});
+
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        AtomicInteger calls = new AtomicInteger();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, () -> 1_000_000L,
+                (tileKey, etag) -> {
+                    calls.incrementAndGet();
+                    return new MapApiClient.TileResult(200, validPng, "\"fresh\"");
+                }, factory, cache);
+
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runAll();
+        assertNotNull(tiles.textureFor(key, 1_000_000L));
+        assertEquals(1, calls.get(), "invalid cache entry must be replaced from the server");
+        assertEquals(1, factory.created);
+        assertEquals("\"fresh\"", cache.loadTile(scope, key).etag());
+    }
+
+    @Test
+    void diskWriteFailureDoesNotPreventLiveTileDisplay() throws IOException {
+        MapClient client = testClient();
+        Path blocked = tempDir.resolve("blocked-cache");
+        Files.writeString(blocked, "not a directory");
+        MapDiskCache cache = new MapDiskCache(blocked);
+        ManualExecutor work = new ManualExecutor();
+        FakeFactory factory = new FakeFactory();
+        TileTextureManager tiles = new TileTextureManager(client, work, Runnable::run, () -> 1_000_000L,
+                (tileKey, etag) -> new MapApiClient.TileResult(200, validPng, "\"etag\""), factory, cache);
+
+        TileTextureManager.TileKey key = new TileTextureManager.TileKey("w", "d:dim", 5, 6);
+        assertNull(tiles.textureFor(key, 1_000_000L));
+        work.runAll();
+        assertNotNull(tiles.textureFor(key, 1_000_000L));
+        assertEquals(1, factory.created);
     }
 }

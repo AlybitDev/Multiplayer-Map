@@ -60,7 +60,10 @@ public final class OverviewTextureManager {
         long maxX;
         long maxZ;
         boolean inFlight;
+        boolean loadingFromDisk;
+        boolean diskChecked;
         boolean refreshRequested;
+        String serverScope = "";
         long lastUsed;
         long lastVerified;
         long nextAttemptAt;
@@ -78,21 +81,30 @@ public final class OverviewTextureManager {
     private final LongSupplier clock;
     private final OverviewFetcher fetcher;
     private final TileTextureManager.TileFactory textures;
+    private final MapDiskCache diskCache;
 
     public OverviewTextureManager(MapClient client) {
         this(client, client.executor(), task -> net.minecraft.client.Minecraft.getInstance().execute(task),
-                System::currentTimeMillis, null, TileTextureManager.minecraftTextureFactory());
+                System::currentTimeMillis, null, TileTextureManager.minecraftTextureFactory(),
+                client.diskCache());
     }
 
     OverviewTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,
                            LongSupplier clock, OverviewFetcher fetcher,
                            TileTextureManager.TileFactory textures) {
+        this(client, workExecutor, callbackExecutor, clock, fetcher, textures, null);
+    }
+
+    OverviewTextureManager(MapClient client, Executor workExecutor, Executor callbackExecutor,
+                           LongSupplier clock, OverviewFetcher fetcher,
+                           TileTextureManager.TileFactory textures, MapDiskCache diskCache) {
         this.client = client;
         this.workExecutor = workExecutor;
         this.callbackExecutor = callbackExecutor;
         this.clock = clock;
         this.fetcher = fetcher;
         this.textures = textures;
+        this.diskCache = diskCache;
     }
 
     /**
@@ -112,6 +124,7 @@ public final class OverviewTextureManager {
                 return null;
             }
             entry = new Entry(key);
+            entry.serverScope = MapDiskCache.serverScope(client.config().normalizedServerUrl());
             entry.lastUsed = nowMillis;
             entries.put(key, entry);
         }
@@ -125,7 +138,13 @@ public final class OverviewTextureManager {
             return new OverviewTexture(entry.textureId, entry.minX, entry.minZ, entry.maxX, entry.maxZ);
         }
 
-        if (!entry.inFlight && nowMillis >= entry.nextAttemptAt) {
+        if (diskCache != null && !entry.diskChecked && !entry.loadingFromDisk) {
+            entry.diskChecked = true;
+            startDiskLoad(entry);
+            return null;
+        }
+
+        if (!entry.inFlight && !entry.loadingFromDisk && nowMillis >= entry.nextAttemptAt) {
             startFetch(entry, null, nowMillis);
         }
         return null;
@@ -174,6 +193,73 @@ public final class OverviewTextureManager {
         }
     }
 
+    private void startDiskLoad(Entry entry) {
+        MapDiskCache cache = diskCache;
+        if (cache == null) {
+            return;
+        }
+        long generation = client.generation();
+        entry.loadingFromDisk = true;
+        OverviewKey key = entry.key;
+        String scope = entry.serverScope;
+        workExecutor.execute(() -> {
+            MapDiskCache.CachedOverview cached = null;
+            try {
+                cached = cache.loadOverview(scope, key);
+                if (cached != null) {
+                    validateOverviewResult(new MapApiClient.OverviewResult(
+                            200, cached.png(), cached.etag(), cached.width(), cached.height(),
+                            cached.minX(), cached.minZ(), cached.maxX(), cached.maxZ()));
+                }
+            } catch (RuntimeException e) {
+                cached = null;
+                LOGGER.debug("Ignoring invalid cached overview for {}: {}", key, e.getMessage());
+                cache.removeOverview(scope, key);
+            }
+            MapDiskCache.CachedOverview result = cached;
+            callbackExecutor.execute(() -> applyDiskResult(key, entry, generation, result));
+        });
+    }
+
+    private void applyDiskResult(OverviewKey key, Entry entry, long generation,
+                                 MapDiskCache.CachedOverview cached) {
+        if (client.generation() != generation || entries.get(key) != entry) {
+            return;
+        }
+        entry.loadingFromDisk = false;
+        long now = clock.getAsLong();
+        if (cached == null) {
+            if (!entry.inFlight && now >= entry.nextAttemptAt) {
+                startFetch(entry, null, now);
+            }
+            return;
+        }
+        Identifier identifier;
+        try {
+            identifier = textures.create(cached.png());
+        } catch (RuntimeException e) {
+            LOGGER.warn("Could not create cached overview texture for {}", key, e);
+            if (diskCache != null) {
+                diskCache.removeOverview(entry.serverScope, key);
+            }
+            if (!entry.inFlight && now >= entry.nextAttemptAt) {
+                startFetch(entry, null, now);
+            }
+            return;
+        }
+        entry.textureId = identifier;
+        entry.etag = cached.etag();
+        entry.minX = cached.minX();
+        entry.minZ = cached.minZ();
+        entry.maxX = cached.maxX();
+        entry.maxZ = cached.maxZ();
+        entry.state = State.LOADED;
+        entry.lastVerified = 0L;
+        entry.nextAttemptAt = 0L;
+        entry.failures = 0;
+        entry.refreshRequested = false;
+    }
+
     private void startFetch(Entry entry, String etag, long nowMillis) {
         MapApiClient api = client.api();
         if (fetcher == null && api == null) {
@@ -182,6 +268,8 @@ public final class OverviewTextureManager {
         long generation = client.generation();
         entry.inFlight = true;
         OverviewKey key = entry.key;
+        String scope = entry.serverScope;
+        MapDiskCache cache = diskCache;
         OverviewFetcher fetch = fetcher != null
                 ? fetcher
                 : (overviewKey, overviewEtag) -> api.fetchOverview(
@@ -190,6 +278,11 @@ public final class OverviewTextureManager {
             try {
                 MapApiClient.OverviewResult result = fetch.fetch(key, etag);
                 validateOverviewResult(result);
+                if (cache != null && result.status() == 200) {
+                    cache.storeOverview(scope, key, result.png(), result.etag(),
+                            result.width(), result.height(),
+                            result.minX(), result.minZ(), result.maxX(), result.maxZ());
+                }
                 callbackExecutor.execute(() -> applyResult(key, entry, generation, result));
             } catch (RuntimeException e) {
                 String message = e instanceof MapApiClient.ApiException

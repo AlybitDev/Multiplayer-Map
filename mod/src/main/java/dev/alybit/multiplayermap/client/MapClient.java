@@ -27,6 +27,7 @@ public final class MapClient {
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger();
 
     private final Path configPath;
+    private final MapDiskCache diskCache;
     private final ExecutorService executor;
     private final TileTextureManager tiles;
     private final OverviewTextureManager overviews;
@@ -45,6 +46,8 @@ public final class MapClient {
     private volatile ServerInfoHolder serverInfo;
     private volatile long serverStaleAfterSeconds;
     private volatile long serverClockOffsetMs;
+    /** True after a connection failure or 5xx response until the server answers again. */
+    private volatile boolean serverOffline;
 
     private ClientLevel lastLevel;
     private String currentWorldKey = "";
@@ -58,6 +61,8 @@ public final class MapClient {
         MapConfig sanitized = initialConfig.copy();
         sanitized.sanitize();
         this.config = sanitized;
+        this.diskCache = configPath == null
+                ? null : new MapDiskCache(configPath.toAbsolutePath().resolveSibling("multiplayermap-cache"));
         this.executor = Executors.newFixedThreadPool(4, runnable -> {
             Thread thread = new Thread(runnable, "multiplayermap-net-" + THREAD_COUNTER.incrementAndGet());
             thread.setDaemon(true);
@@ -127,6 +132,19 @@ public final class MapClient {
 
     public boolean isConfigured() {
         return api != null;
+    }
+
+    /** True while the configured map server is unreachable or returning a server error. */
+    public boolean isMapServerOffline() {
+        return api != null && serverOffline;
+    }
+
+    void updateServerReachability(boolean reachable) {
+        serverOffline = !reachable;
+    }
+
+    MapDiskCache diskCache() {
+        return diskCache;
     }
 
     public boolean isUploadEnabled() {
@@ -274,13 +292,14 @@ public final class MapClient {
 
     private void rebuildApi() {
         MapConfig cfg = config;
+        serverOffline = false;
         if (!cfg.hasCredentials()) {
             api = null;
             configError = "Map server is not configured. Open Settings to enter the URL and password.";
             return;
         }
         try {
-            api = new MapApiClient(cfg);
+            api = new MapApiClient(cfg, this::updateServerReachability);
             configError = "";
         } catch (IllegalArgumentException e) {
             api = null;
